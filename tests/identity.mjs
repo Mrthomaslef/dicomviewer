@@ -12,7 +12,7 @@ const ctx = { createImageData: (w, h) => new ImageData(w, h), putImageData() {},
 globalThis.document ??= { createElement: () => ({ getContext: () => ctx, toBlob: (f) => f(new Blob(['image'])) }) };
 const src = new URL('../src/core', import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1');
 const bundle = await build({
-  stdin: { contents: "export { readDicomExams, dicomToTPack } from './dicomExam'; export { parseDicomFiles } from './dicomReader'; export { buildTPackArchive } from './tpackBuilder'; export { overviewText } from './aiReport'; export { cleanText, personalWords } from './identity';", resolveDir: src, loader: 'ts' },
+  stdin: { contents: "export { readDicomExams, dicomToTPack } from './dicomExam'; export { parseDicomFiles } from './dicomReader'; export { buildTPackArchive } from './tpackBuilder'; export { overviewText } from './aiReport'; export { cleanText, cleanProse, personalWords } from './identity';", resolveDir: src, loader: 'ts' },
   bundle: true, format: 'esm', platform: 'browser', write: false, logLevel: 'error', define: { 'import.meta.url': '"http://localhost/"' },
 });
 const m = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString('base64')}`);
@@ -62,6 +62,37 @@ await check('textes tapés dans le Studio', pn('NOMFICTIF^LUCAS'), 'AX OS', { ca
 // Rien d'utile ne doit être abîmé
 const words = m.personalWords(['NOMFICTIF^LUCAS', '8012345678', 'LI^AX', 'ROY^OS']);
 for (const t of ['GENOU', 'AX T1', 'IRM GENOU DROIT', 'T2 fs tse Coro DRB', 'Bassin Mou 1,00', 'i-Spiral  2.0  B30f', 'TISSU MOU TF-H', 'InPhase: Ax T1 Flex DL', 'S9 — SAG T1 DRB', 'IRM 2021-03 SAG DP FS 3D', 'Rachis L4-L5', 'TAP 512x512 1.25 mm', 'AX OS 0.6/0.3']) ok(`intact : ${t}`, m.cleanText(t, words) === t, m.cleanText(t, words) === t ? '' : m.cleanText(t, words));
-ok('date rédigée par le radiologue gardée', m.cleanText('Opéré le 12/03/2020', words, false) === 'Opéré le 12/03/2020');
-console.log(bad ? `${bad} échec(s)` : 'Conversions : rien de nominatif ne reste');
+/** Un patient dont le nom est aussi un mot, ou se cache dans un mot : sur les deux conversions, texte exact attendu. */
+async function exact(header, series, wanted, prose = []) {
+  const files = Array.from({ length: 5 }, (_, k) => new File([dicom({ ...pn(header), '0008103e': ['LO', series] }, { k, size: 16 })], `f${k}.dcm`));
+  const read = (bytes) => JSON.parse(strFromU8(unzipSync(bytes)['manifest.json']));
+  const [exam] = await m.readDicomExams(files, false);
+  const list = await m.parseDicomFiles(files);
+  const got = [read(await m.dicomToTPack(exam)).series[0].description];
+  const write = (t) => m.buildTPackArchive({ caseId: 'CT-X-1', title: 'CT-X-1', modality: 'CT', anatomicalRegion: series, clinicalHistory: t, diagnosis: t, seriesOptions: list.map((s) => ({ series: s, seriesId: 's1_ct', description: series, startIndex: 0, endIndex: 4, step: 1, capMatrix512: true, doublePackCt: false, fullDepth: false, customWindowCenter: 50, customWindowWidth: 350, masks: [], annotationsByOriginalSlice: { 0: [{ id: 'a', type: 'text', points: [[0, 0]], label: t }] } })) });
+  const a = read(await write(prose[0]?.[0] ?? ''));
+  got.push(a.series[0].description, a.anatomicalRegion);
+  ok(`${header} : ${series} -> ${wanted}`, got.every((x) => x === wanted), got.every((x) => x === wanted) ? '' : JSON.stringify(got));
+  for (const [t, w = t] of prose) {
+    const r = read(await write(t));
+    const three = [r.clinicalHistory, r.diagnosis, r.series[0].slices[0].annotations[0].label];
+    ok(`${header} : « ${t} » -> « ${w} »`, three.every((x) => x === w), three.every((x) => x === w) ? '' : JSON.stringify(three));
+  }
+}
+await exact('NOMFICTIF^PAUL', 'AX EPAULE DROITE', 'AX EPAULE DROITE', [['Conflit de l’épaule droite'], ['Conflit de l\'épaule droite'], ['Épaulement osseux'], ['Paul, conflit de l’épaule', 'conflit de l’épaule']]);
+await exact('NOMFICTIF^PAUL', 'EPAULE PAUL', 'EPAULE');
+await exact('NOMFICTIF^PAUL', 'ÉPAULE', 'ÉPAULE');
+await exact('NOMFICTIF^PAUL', 'EPAULENOMFICTIF', 'EPAULE');
+await exact('DROIT^LUCAS', 'SAG GENOU DROIT', 'SAG GENOU DROIT', [['Rupture du LCA droit'], ['Rupture du LCA Droit'], ['GENOU DROIT : RUPTURE DU LCA'], ['Fracture de la cheville droite']]);
+await exact('LONG^MARC', 'AX BICEPS LONG', 'AX BICEPS LONG', [['Tendon du long biceps'], ['Longue portion du biceps'], ['Marc a mal', 'a mal']]);
+await exact('NOMFICTIF^REMI', 'AX PREMIER RAYON', 'AX PREMIER RAYON', [['Fracture du premier métatarsien'], ['Premier métatarsien']]);
+await exact('NOMFICTIF^ANNE', 'AX ANNEAU PELVIEN', 'AX ANNEAU PELVIEN', [['Douleur depuis une année'], ['Fracture de l’anneau pelvien'], ['Année 2020, puis annexe']]);
+await exact('PETIT^ROSE', 'AX PETIT BASSIN', 'AX PETIT BASSIN', [['Fracture du petit trochanter'], ['Petit épanchement']]);
+await exact('GAUCHE^CLAIRE', 'COR HANCHE GAUCHE', 'COR HANCHE GAUCHE', [['Hanche gauche, lésion claire']]);
+await exact('SAGE^REMI', 'AX PASSAGE VISSAGE REMISE', 'AX PASSAGE VISSAGE REMISE');
+await exact('NOMFICTIF^PAUL', 'AX GENOUPAUL', 'AX GENOU');
+await exact('MARCHE^TOM', 'AX TOMODENSITOMETRIE', 'AX TOMODENSITOMETRIE', [['Boiterie à la marche. Marche difficile']]);
+await exact('COSTA^LEA', 'AX COSTAL', 'AX COSTAL', [['Fracture costale, pléural']]);
+await exact('NOMFICTIF^LUCAS', 'AX OS', 'AX OS', [['Genou de M. NOMFICTIF, opéré le 12/03/2020', 'Genou de, opéré le 12/03/2020'], ['Vu par lucas nomfictif ce jour', 'Vu par ce jour'], ['Ligne 1\nLigne 2']]);
+console.log(bad ? `${bad} échec(s)` : 'Conversions : rien de nominatif ne reste, aucun mot utile perdu');
 process.exit(bad ? 1 : 0);
