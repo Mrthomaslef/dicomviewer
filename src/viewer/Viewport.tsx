@@ -6,7 +6,7 @@ import {
   Graphic, PackModel, ShownPlane, Tool, Transform, View, crossLine, graphicKey, isDrawTool, shownPlane,
 } from './model';
 import { PixelBuffer, drawAnnotation, drawGraphic, graphicLines, paintPixels } from './draw';
-import { Volume, reslice, shrinkFor } from './volume';
+import { Volume, extentOf, reslice, shrinkFor } from './volume';
 import { domainOf, toPhysical } from './window';
 
 export interface Controller {
@@ -98,9 +98,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
   const plane = shownPlane(model, view, volume);
   const domain = domainOf(archive, s, view.windowKey);
   const wl = view.wl ?? domain.base;
-  const extent = volume
-    ? Math.max(...[0, 1, 2].map((a) => Math.max(...volume.corners.map((c) => c[a])) - Math.min(...volume.corners.map((c) => c[a]))))
-    : 0;
+  const extent = volume ? extentOf(volume) : 0;
   const makeT = (p: ShownPlane, v: View, w: number, h: number) => new Transform(p, v, w, h, inMpr ? extent : undefined);
   const t = makeT(plane, view, Math.max(1, size.w), Math.max(1, size.h));
   const tRef = useRef(t);
@@ -821,6 +819,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
             {!compact && !view.mpr && s.pixelSpacing && s.effectiveSliceThickness && total > 1 ? (
               <span>{String(s.effectiveSliceThickness).replace('.', ',')} mm</span>
             ) : null}
+            {view.flipH !== view.flipV && <span className="vp-warn">Miroir</span>}
             {props.linkBadge && <span className="vp-link">{props.linkBadge}</span>}
           </div>
           <div className="vp-bl">

@@ -106,6 +106,10 @@ export async function buildVolume(
   return { nx, ny, nz, data, min, origin, center, inv, corners, fine: Math.min(sx, sy, len(c)), gap: len(c) };
 }
 
+/** Plus grande dimension du volume (mm). */
+export const extentOf = (v: Volume) =>
+  Math.max(...[0, 1, 2].map((a) => Math.max(...v.corners.map((c) => c[a])) - Math.min(...v.corners.map((c) => c[a]))));
+
 /** Ramène un point dans le volume. */
 export function inside(vol: Volume, c: Vec3): Vec3 {
   const half = [vol.nx / 2, vol.ny / 2, vol.nz / 2];

@@ -78,7 +78,7 @@ export const ACTIONS: ActionDef[] = [
   { id: 'reset', group: 'Image', label: 'Réinitialiser', keys: ['R'] },
   { id: 'fit', group: 'Image', label: 'Ajuster', keys: ['0'] },
   { id: 'oneToOne', group: 'Image', label: 'Pixels 1:1', keys: ['Shift+Z'] },
-  { id: 'flipH', group: 'Image', label: 'Miroir horizontal', keys: ['H'] },
+  { id: 'flipH', group: 'Image', label: 'Miroir droite-gauche', keys: ['H'] },
   { id: 'flipV', group: 'Image', label: 'Miroir vertical', keys: ['Shift+H'] },
   { id: 'rotR', group: 'Image', label: 'Rotation à droite', keys: ['Shift+ArrowRight'] },
   { id: 'rotL', group: 'Image', label: 'Rotation à gauche', keys: ['Shift+ArrowLeft'] },

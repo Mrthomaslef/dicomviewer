@@ -8,8 +8,9 @@ import {
 import { LoadedTPackArchive } from '../core/tpackLoader';
 import { SeriesManifest } from '../types/manifest';
 import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
-import { Graphic, MprState, PackModel, Tool, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
-import { Volume, buildVolume, inside } from '../viewer/volume';
+import { Graphic, MprState, PackModel, Tool, Transform, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
+import { Volume, buildVolume, extentOf, inside } from '../viewer/volume';
+import { Shift, back, carry, register } from '../viewer/register';
 import { Controller, Viewport, space } from '../viewer/Viewport';
 import { ActionId, Bindings, comboOf, defaultBindings, loadBindings, prettyCombo, saveBindings } from '../viewer/shortcuts';
 import { presetsOf, savePreset, domainOf } from '../viewer/window';
@@ -270,26 +271,50 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
     [model]
   );
   const pointOf = useCallback((v: View): Vec3 => v.mpr?.center ?? centerOf(v), [centerOf]);
-  /** Comment la fenêtre j suit la fenêtre i. */
+  /** Recalages entre repères différents : null = essayé sans succès. Les réglages à la main passent avant. */
+  const shifts = useRef(new Map<string, Shift | null>());
+  const byHand = useRef(new Map<string, Shift>());
+  const mirrored = useCallback((a: View, b: View) => a.flipH !== b.flipH && Math.abs(normalOf(a)[0]) < 0.7, [normalOf]);
+  /** Passage d'un point de a vers b, s'il est connu. */
+  const shiftFor = useCallback(
+    (a: View, b: View): (Shift & { exact: boolean }) | null => {
+      const ga = model.geometry(a.seriesId);
+      const gb = model.geometry(b.seriesId);
+      if (!ga || !gb) return null;
+      const mirror = mirrored(a, b);
+      const hand = byHand.current.get(`${a.seriesId}>${b.seriesId}>${mirror}`);
+      if (hand) return { ...hand, exact: false };
+      if (ga.space === gb.space) return { d: [0, 0, 0], mirror: false, exact: true };
+      const s = shifts.current.get(`${ga.space}>${gb.space}>${mirror}`);
+      return s ? { ...s, exact: false } : null;
+    },
+    [mirrored, model]
+  );
+  /**
+   * Comment la fenêtre j suit la fenêtre i : 3D = même repère, calé = repères superposés,
+   * mm = même déplacement, ≈ = même proportion de la pile, faute de position dans le fichier.
+   */
   const linkKind = useCallback(
-    (a: View, b: View): '3D' | 'mm' | 'n°' | null => {
+    (a: View, b: View): '3D' | 'calé' | 'mm' | '≈' | null => {
       const ga = model.geometry(a.seriesId);
       const gb = model.geometry(b.seriesId);
       if (a.mpr || b.mpr) {
         // Le MPR 3 plans a sa propre synchronisation.
         if (!ga || !gb || [a, b].some((v) => v.mpr && v.mpr.role !== 'free')) return null;
         if (Math.abs(dot(normalOf(a), normalOf(b))) < 0.9) return null;
-        return ga.oriented && gb.oriented && ga.space === gb.space ? '3D' : 'mm';
+      } else if (ga?.oriented && gb?.oriented) {
+        if (Math.abs(dot(normalOf(a), normalOf(b))) < 0.9) return null;
+      } else {
+        const pa = model.plane(a.seriesId);
+        const pb = model.plane(b.seriesId);
+        if (pa && pb && pa !== pb) return null;
       }
-      if (ga?.oriented && gb?.oriented && ga.space === gb.space) {
-        return Math.abs(dot(unit(cross(ga.u, ga.v)), unit(cross(gb.u, gb.v)))) > 0.9 ? '3D' : null;
-      }
-      const pa = model.plane(a.seriesId);
-      const pb = model.plane(b.seriesId);
-      if (pa && pb && pa !== pb) return null;
-      return model.hasRealZ(a.seriesId) && model.hasRealZ(b.seriesId) ? 'mm' : 'n°';
+      const s = shiftFor(a, b);
+      if (s) return s.exact ? '3D' : 'calé';
+      if (a.mpr || b.mpr) return 'mm';
+      return model.hasRealZ(a.seriesId) && model.hasRealZ(b.seriesId) ? 'mm' : '≈';
     },
-    [model, normalOf]
+    [model, normalOf, shiftFor]
   );
   const zOf = useCallback((id: string) => model.manifest(id).slices.map((x) => x.zPosition), [model]);
   const follow = useCallback(
@@ -297,16 +322,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       const kind = linkKind(a, b);
       const count = model.manifest(b.seriesId).sliceCount;
       if (!kind) return b.slice;
-      if (kind === '3D') {
-        const ga = model.geometry(a.seriesId)!;
-        const gb = model.geometry(b.seriesId)!;
-        const n = unit(cross(gb.u, gb.v));
-        const sa = model.manifest(a.seriesId);
-        const mid = add(add(ga.positions[slice], ga.u, (sa.width * ga.sx) / 2), ga.v, (sa.height * ga.sy) / 2);
-        const sb = model.manifest(b.seriesId);
-        const half = dot(add(mul(gb.u, (sb.width * gb.sx) / 2), gb.v, (sb.height * gb.sy) / 2), n);
-        return nearest(gb.positions.map((p) => dot(p, n) + half), dot(mid, n));
-      }
+      const shift = shiftFor(a, b);
+      if (shift) return sliceAt(b.seriesId, carry(shift, centerOf({ ...a, slice })));
       const a0 = anchors.current[ai]?.slice ?? a.slice;
       const b0 = anchors.current[bi]?.slice ?? b.slice;
       if (kind === 'mm') {
@@ -314,9 +331,11 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         const zb = zOf(b.seriesId);
         return nearest(zb, zb[b0] + za[slice] - za[a0]);
       }
-      return Math.max(0, Math.min(count - 1, b0 + slice - a0));
+      // Sans position dans le fichier : deux séries du même plan couvrent à peu près la même région.
+      const ratio = (count - 1) / Math.max(1, model.manifest(a.seriesId).sliceCount - 1);
+      return Math.max(0, Math.min(count - 1, Math.round(b0 + (slice - a0) * ratio)));
     },
-    [linkKind, model, zOf]
+    [centerOf, linkKind, model, shiftFor, sliceAt, zOf]
   );
   /** Vue b déplacée comme a, quand l'une des deux est un plan recalculé. */
   const followPlane = useCallback(
@@ -325,14 +344,14 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       if (!kind) return b;
       const n = normalOf(b);
       const from = pointOf(b);
-      const target =
-        kind === '3D' ? pointOf(a) : add(pointOf(anchors.current[bi] ?? b), sub(pointOf(a), pointOf(anchors.current[ai] ?? a)));
+      const shift = shiftFor(a, b);
+      const target = shift ? carry(shift, pointOf(a)) : add(pointOf(anchors.current[bi] ?? b), sub(pointOf(a), pointOf(anchors.current[ai] ?? a)));
       if (!b.mpr) return { ...b, slice: sliceAt(b.seriesId, target) };
       const vol = volumeOf(b);
       const c = add(from, n, dot(sub(target, from), n));
       return { ...b, mpr: { ...b.mpr, center: vol ? inside(vol, c) : c } };
     },
-    [linkKind, normalOf, pointOf, sliceAt, volumeOf]
+    [linkKind, normalOf, pointOf, shiftFor, sliceAt, volumeOf]
   );
   const anchor = useCallback(() => {
     anchors.current = st.current.views;
@@ -341,8 +360,10 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const alignTo = useCallback(
     (a: View, b: View): number => {
       const kind = linkKind(a, b);
-      if (a.mpr) return kind === '3D' ? sliceAt(b.seriesId, a.mpr.center) : b.slice;
-      if (kind === '3D') return follow(a, -1, a.slice, b, -1);
+      const shift = kind && shiftFor(a, b);
+      if (shift) return sliceAt(b.seriesId, carry(shift, pointOf(a)));
+      if (a.mpr) return b.slice;
+      if (kind === '≈') return Math.round((a.slice * (model.manifest(b.seriesId).sliceCount - 1)) / Math.max(1, model.manifest(a.seriesId).sliceCount - 1));
       if (kind === 'mm' && model.manifest(a.seriesId).modality === model.manifest(b.seriesId).modality) {
         const zb = zOf(b.seriesId);
         const z = zOf(a.seriesId)[a.slice];
@@ -350,7 +371,35 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       }
       return b.slice;
     },
-    [follow, linkKind, model, sliceAt, zOf]
+    [linkKind, model, pointOf, shiftFor, sliceAt, zOf]
+  );
+  /** Même échelle en mm et même point anatomique au centre, quel que soit le champ de vue de chaque série. */
+  const frameTo = useCallback(
+    (a: View, i: number, b: View, j: number): View => {
+      const shift = linkKind(a, b) && shiftFor(a, b);
+      const sized = (k: number) => {
+        const el = root.current?.querySelector<HTMLElement>(`[data-viewport="${k}"]`);
+        return el && el.clientWidth > 0 ? ([el.clientWidth, el.clientHeight] as const) : null;
+      };
+      const [sa, sb] = [sized(i), sized(j)];
+      if (!shift || !sa || !sb || (a.mpr && !volumeOf(a)) || (b.mpr && !volumeOf(b))) return b;
+      const make = (v: View, [w, h]: readonly [number, number]) => {
+        const vol = volumeOf(v);
+        return new Transform(shownPlane(model, v, vol), v, w, h, v.mpr && vol ? extentOf(vol) : undefined);
+      };
+      const ta = make(a, sa);
+      if (ta.p.mm.kind !== 'patient' || !ta.p.O) return b;
+      const flat = make({ ...b, zoom: 1, panX: 0, panY: 0 }, sb);
+      if (flat.p.mm.kind !== 'patient' || !flat.p.O) return b;
+      const zoom = Math.max(0.05, Math.min(60, ((ta.s / ta.p.px) * flat.p.px) / flat.s));
+      // Droite et gauche d'un même examen : le point symétrique n'est pas connu, seule l'échelle est commune.
+      if (mirrored(a, b) && !shift.mirror) return { ...b, zoom };
+      const point = carry(shift, ta.imageToPatient(...ta.toImage(sa[0] / 2, sa[1] / 2)));
+      const t = make({ ...b, zoom, panX: 0, panY: 0 }, sb);
+      const [x, y] = t.toScreen(...t.patientToImage(point));
+      return { ...b, zoom, panX: sb[0] / 2 - x, panY: sb[1] / 2 - y };
+    },
+    [linkKind, mirrored, model, shiftFor, volumeOf]
   );
 
   /* ---------- Contrôleur commun aux fenêtres ---------- */
@@ -358,6 +407,22 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
     const cur = () => st.current.views;
     const inGroup = (v: View) => Boolean(v.mpr && v.mpr.role !== 'free');
     const put = (i: number, f: (v: View) => View) => setViews(cur().map((v, j) => (j === i ? f(v) : v)));
+    /** Coupes décalées à la main : ce nouveau calage est gardé pour la suite. */
+    const hold = (i: number) => {
+      const vs = cur();
+      const a = vs[i];
+      vs.forEach((b, j) => {
+        const s = j !== i && linkKind(a, b) ? shiftFor(a, b) : null;
+        if (!s) return;
+        const n = normalOf(b);
+        const d = add(s.d, n, dot(sub(pointOf(b), carry(s, pointOf(a))), n));
+        const next: Shift = { d, mirror: s.mirror };
+        const m = a.flipH !== b.flipH && Math.abs(normalOf(a)[0]) < 0.7;
+        byHand.current.set(`${a.seriesId}>${b.seriesId}>${m}`, next);
+        byHand.current.set(`${b.seriesId}>${a.seriesId}>${m}`, back(next));
+      });
+      anchor();
+    };
     const goTo = (i: number, slice: number, solo = false) => {
       const vs = cur();
       const a = vs[i];
@@ -369,7 +434,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       setViews(
         vs.map((v, j) => (j === i ? moved : !sync ? v : v.mpr ? followPlane(moved, i, v, j) : { ...v, slice: follow(a, i, target, v, j) }))
       );
-      if (st.current.linked && solo) anchor();
+      if (st.current.linked && solo) hold(i);
     };
     const moveCenter = (i: number, d: Vec3, solo = false) => {
       const v = cur()[i];
@@ -383,7 +448,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
           j === i ? moved : x.mpr && inGroup(v) && inGroup(x) ? { ...x, mpr: { ...x.mpr, center } } : sync ? followPlane(moved, i, x, j) : x
         )
       );
-      if (st.current.linked && solo) anchor();
+      if (st.current.linked && solo) hold(i);
     };
     const promote = (i: number) => {
       if (i > 0) {
@@ -434,9 +499,10 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       },
       panBy: (i, dx, dy) => {
         const a = cur()[i];
+        const moved = { ...a, panX: a.panX + dx, panY: a.panY + dy };
         setViews(
           cur().map((v, j) =>
-            j === i || (st.current.linked && linkKind(a, v)) ? { ...v, panX: v.panX + dx, panY: v.panY + dy } : v
+            j === i ? moved : st.current.linked && linkKind(a, v) ? frameTo(moved, i, { ...v, panX: v.panX + dx, panY: v.panY + dy }, j) : v
           )
         );
       },
@@ -447,7 +513,12 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
           const r = zoom / v.zoom;
           return { ...v, zoom, panX: cx - (cx - v.panX) * r, panY: cy - (cy - v.panY) * r };
         };
-        setViews(cur().map((v, j) => (j === i || (inGroup(a) && inGroup(v)) || (st.current.linked && linkKind(a, v)) ? f(v) : v)));
+        const moved = f(a);
+        setViews(
+          cur().map((v, j) =>
+            j === i ? moved : inGroup(a) && inGroup(v) ? f(v) : st.current.linked && linkKind(a, v) ? frameTo(moved, i, f(v), j) : v
+          )
+        );
       },
       rotatePlane: (i, axis, angle) => {
         const a = cur()[i];
@@ -491,7 +562,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         }),
       ask: setAsk,
     };
-  }, [anchor, follow, followPlane, linkKind, model, setViews, volumeOf]);
+  }, [anchor, follow, followPlane, frameTo, linkKind, model, normalOf, pointOf, setViews, shiftFor, volumeOf]);
 
   /* ---------- Onglets ---------- */
   const place = useCallback(
@@ -708,7 +779,6 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       }
       const lead = st.current.views[i];
       if (!lead || lead.seriesId !== v.seriesId) return;
-      const point = pointOf(lead);
       const space = model.geometry(lead.seriesId);
       const changed = new Set(group.map(({ j }) => j));
       setViews(
@@ -716,7 +786,9 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
           if (!changed.has(j) || x.seriesId !== group.find((q) => q.j === j)!.x.seriesId) return x;
           const g = model.geometry(x.seriesId);
           // Même repère : exactement le même point dans les deux examens. Sinon, chacune garde le sien.
-          const same = j !== i && g?.oriented && space?.oriented && g.space === space.space;
+          const link = j !== i ? shiftFor(lead, x) : null;
+          const same = Boolean(link);
+          const point = link ? carry(link, pointOf(lead)) : pointOf(lead);
           if (nativeOf(x) === role) return x.mpr || same ? { ...x, ...square, mpr: null, slice: g ? sliceAt(x.seriesId, same ? point : pointOf(x)) : x.slice } : x;
           const vol = vols.get(j);
           if (!vol) return x;
@@ -730,7 +802,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       if (stuck) say(`${PLANE_LABEL[role]} indisponible sur ${model.manifest(stuck.x.seriesId).description} · ${refusal(stuck.x)}`);
       else if (!v.mpr && vols.get(i)) warnVolume(vols.get(i)!, space?.holes);
     },
-    [anchor, ctl, ensureVolume, linkKind, model, pointOf, say, setViews, sliceAt, volKey, warnVolume]
+    [anchor, ctl, ensureVolume, linkKind, model, pointOf, say, setViews, shiftFor, sliceAt, volKey, warnVolume]
   );
 
   const setSlab = useCallback(
@@ -838,6 +910,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const toggleLink = useCallback(() => {
     if (st.current.linked) {
       setLinked(false);
+      byHand.current.clear();
       return;
     }
     goTab(BASE);
@@ -852,11 +925,77 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
     }
     anchor();
     setViews(
-      vs.map((v, j) => (j === st.current.active ? v : v.mpr ? (linkKind(a, v) === '3D' ? followPlane(a, st.current.active, v, j) : v) : { ...v, slice: alignTo(a, v) }))
+      vs.map((v, j) => (j === st.current.active ? v : v.mpr ? (shiftFor(a, v) ? followPlane(a, st.current.active, v, j) : v) : { ...v, slice: alignTo(a, v) }))
     );
     anchor();
     setLinked(true);
-  }, [alignTo, anchor, followPlane, goTab, linkKind, say, setLayout, setViews]);
+  }, [alignTo, anchor, followPlane, goTab, linkKind, say, setLayout, setViews, shiftFor]);
+
+  /* Séries liées : recale ce qui n'a pas de repère commun, puis met coupes, échelle et cadrage en accord. */
+  const linkKeys = linked ? views.map((v) => `${v.seriesId}|${v.flipH}|${v.mpr?.role ?? ''}`).join('\n') : '';
+  const lastKeys = useRef<string[]>([]);
+  const [aligning, setAligning] = useState(false);
+  useEffect(() => {
+    const keys = linkKeys ? linkKeys.split('\n') : [];
+    const before = lastKeys.current;
+    lastKeys.current = keys;
+    if (keys.length < 2) return;
+    let stop = false;
+    // La fenêtre qui n'a pas changé sert de référence.
+    const same = keys.map((k, i) => before[i] === k);
+    const lead = same[st.current.active] || !same.includes(true) ? st.current.active : same.indexOf(true);
+    const agree = () => {
+      const vs = st.current.views;
+      const a = vs[lead];
+      if (stop || !a) return;
+      setViews(
+        vs.map((b, j) => {
+          if (j === lead || !linkKind(a, b)) return b;
+          const moved = shiftFor(a, b) ? (b.mpr ? followPlane(a, lead, b, j) : { ...b, slice: alignTo(a, b) }) : b;
+          return frameTo(a, lead, moved, j);
+        })
+      );
+      anchor();
+    };
+    void (async () => {
+      // La disposition vient peut-être de changer : la taille des fenêtres doit être connue.
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      agree();
+      let fresh = 0;
+      let failed = false;
+      for (let j = 0; j < keys.length && !stop; j++) {
+        const [a, b] = [st.current.views[lead], st.current.views[j]];
+        if (j === lead || !a || !b || !linkKind(a, b) || shiftFor(a, b)) continue;
+        const ga = model.geometry(a.seriesId);
+        const gb = model.geometry(b.seriesId);
+        if (!ga || !gb) continue;
+        // Anciens fichiers sans orientation : mêmes positions et même modalité = même examen, déjà en accord.
+        const [za, zb] = [zOf(a.seriesId), zOf(b.seriesId)];
+        const overlap = Math.min(Math.max(...za), Math.max(...zb)) - Math.max(Math.min(...za), Math.min(...zb));
+        if (!ga.oriented && !gb.oriented && overlap > 0 && model.manifest(a.seriesId).modality === model.manifest(b.seriesId).modality) continue;
+        const m = mirrored(a, b);
+        const key = `${ga.space}>${gb.space}>${m}`;
+        if (!shifts.current.has(key)) {
+          setAligning(true);
+          const s = await register(archive, a.seriesId, ga, b.seriesId, gb, m).catch(() => null);
+          shifts.current.set(key, s);
+          shifts.current.set(`${gb.space}>${ga.space}>${m}`, s && back(s));
+          if (stop) break;
+          if (s) fresh++;
+          else failed = true;
+        }
+      }
+      setAligning(false);
+      if (stop) return;
+      if (fresh) agree();
+      if (failed) say('Recalage automatique impossible · Maj + molette pour caler une série');
+      else if (fresh) say('Examens recalés sur l’anatomie');
+    })();
+    return () => {
+      stop = true;
+      setAligning(false);
+    };
+  }, [linkKeys, alignTo, anchor, archive, followPlane, frameTo, linkKind, mirrored, model, say, setViews, shiftFor, zOf]);
 
   const oneToOne = useCallback(() => {
     const i = st.current.active;
@@ -1135,6 +1274,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         {btn(layout === '22', 'layout22', '4 images', <Grid2x2 />, 'wide')}
         <button type="button" className="tb narrow" title="Disposition" aria-label="Disposition" onClick={openPop('layout')}>{layout === '11' ? <Square /> : layout === '22' || layout === '23' || layout === 'mpr' ? <Grid2x2 /> : <Columns2 />}</button>
         {btn(linked, 'link', linked ? 'Délier les séries' : 'Lier les séries', <Link2 />)}
+        {btn(activeView.flipH !== activeView.flipV, 'flipH', 'Miroir droite-gauche', <FlipHorizontal2 />)}
         {btn(cine !== null, 'cine', 'Ciné', cine !== null ? <Pause /> : <Play />)}
         <hr />
         {btn(false, 'reset', 'Réinitialiser', <RotateCcw />)}
@@ -1172,7 +1312,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
             return refLines && !groupOn && j === active ? [{ index: j, view: o, volume: volumeOf(o), color: '#5BC0FF', group: false }] : [];
           });
           const vol = volumeOf(v);
-          const badge = linked && i !== active ? linkKind(activeView, v) : null;
+          const kind = linked && i !== active ? linkKind(activeView, v) : null;
+          const badge = kind && kind !== '3D' && kind !== 'calé' && aligning ? 'recalage…' : kind;
           return (
             <Viewport
               key={i}
@@ -1288,7 +1429,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
             {([
               ['rotL', 'Rotation à gauche', <RotateCcw key="a" />],
               ['rotR', 'Rotation à droite', <RotateCw key="b" />],
-              ['flipH', 'Miroir horizontal', <FlipHorizontal2 key="c" />],
+              ['flipH', 'Miroir droite-gauche', <FlipHorizontal2 key="c" />],
               ['flipV', 'Miroir vertical', <FlipVertical2 key="d" />],
               ['invert', 'Inverser', <Contrast key="e" />],
               ['fit', 'Ajuster', <Scaling key="f" />],
