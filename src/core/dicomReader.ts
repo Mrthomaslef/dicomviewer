@@ -325,7 +325,9 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
     const spacingSource: ParsedDicomSlice['spacingSource'] =
       psRaw.length < 2 || !(psRaw[0] > 0) || !(psRaw[1] > 0)
         ? 'none'
-        : patientSpacing
+        : patientSpacing &&
+          // En radiographie, un espacement non étalonné est celui du détecteur (agrandissement non corrigé).
+          (!['CR', 'DX', 'XA'].includes(modality) || (dataSet.string('x00280a02') || '').trim())
         ? 'PixelSpacing'
         : 'ImagerPixelSpacing';
 
