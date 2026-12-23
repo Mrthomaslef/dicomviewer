@@ -9,9 +9,10 @@ import {
 } from '../core/caseLibraryDb';
 import { LoadedTPackArchive, loadTPackFromBuffer } from '../core/tpackLoader';
 import {
-  connectAndScanLocalDirectory, getSavedDirectoryHandle, loadSavedGoogleDriveConfig, supportsFileSystemAccessApi,
+  FoundFile, getSavedDirectoryHandle, readLocalDirectory, loadSavedGoogleDriveConfig, supportsFileSystemAccessApi,
   syncFromGoogleDrive,
 } from '../core/storageConnectors';
+import { dicomToTPack, droppedFiles, readDicomExams, sortFiles } from '../core/dicomExam';
 import { Floating } from '../viewer/panels';
 import '../viewer/viewer.css';
 import './library.css';
@@ -62,6 +63,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
     }
   });
   const [query, setQuery] = useState('');
+  const [format, setFormat] = useState<'all' | 'dicom' | 'tpack'>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -103,13 +105,14 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
   const shown = useMemo(
     () =>
       (exams ?? []).filter((c) => {
+        if (format !== 'all' && (c.format ?? 'tpack') !== format) return false;
         if (!words.length) return inPlace(c, place);
         const labels = (c.manifest?.series ?? []).flatMap((s) => s.slices.flatMap((x) => (x.annotations ?? []).map((a) => a.label ?? '')));
         const text = plain([nameOf(c), c.id, regionOf(c), kindsOf(c), c.folder, c.clinicalHistory, c.diagnosis, ...labels].join(' '));
         return words.every((w) => text.includes(w));
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [exams, place, query, inPlace]
+    [exams, place, query, format, inPlace]
   );
 
   // Vignettes manquantes : une à la fois, sans bloquer l'affichage.
@@ -129,29 +132,60 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
     };
   }, [shown]);
 
-  const add = async (list: File[]) => {
-    const ok = list.filter((f) => /\.(tpack|zip)$/i.test(f.name) && !f.name.startsWith('._'));
-    if (!ok.length) return;
-    let bad = 0;
-    for (let i = 0; i < ok.length; i++) {
-      const f = ok[i];
-      setStatus(`Import ${i + 1} sur ${ok.length}`);
-      const path = (f.webkitRelativePath || '').split('/');
-      const folder = path.length > 2 ? path[1] : place.kind === 'folder' ? place.name : undefined;
-      await importTPack(new Uint8Array(await f.arrayBuffer()), f.name, 'local', folder).catch(() => bad++);
+  const importAll = async (list: FoundFile[]) => {
+    const here = place.kind === 'folder' ? place.name : undefined;
+    const notes: string[] = [];
+    try {
+      setStatus('Lecture des fichiers…');
+      const folderOf = new Map(list.map((x) => [x.file, x.folder]));
+      const { tpacks, dicoms } = await sortFiles(list.map((x) => x.file));
+      let bad = 0;
+      for (let i = 0; i < tpacks.length; i++) {
+        const f = tpacks[i];
+        setStatus(`Import ${i + 1} sur ${tpacks.length}`);
+        await importTPack(new Uint8Array(await f.arrayBuffer()), f.name, 'local', folderOf.get(f) ?? here).catch(() => bad++);
+      }
+      if (bad) notes.push(`${plural(bad, 'fichier')} illisible${bad > 1 ? 's' : ''}`);
+      if (dicoms.length) {
+        const found = await readDicomExams(dicoms, false, (r) => setStatus(`Lecture ${Math.round(r * 100)} %`));
+        const known = new Set((await listCasesFromIndexedDB()).map((c) => c.id));
+        const fresh = found.filter((x) => !known.has(x.manifest.caseId));
+        for (let i = 0; i < fresh.length; i++) {
+          const bytes = await dicomToTPack(fresh[i], (r) =>
+            setStatus(`Import${fresh.length > 1 ? ` ${i + 1} sur ${fresh.length}` : ''} · ${Math.round(r * 100)} %`)
+          );
+          await importTPack(bytes, fresh[i].manifest.caseId, 'local', here, 'dicom');
+          fresh[i].frames.dispose();
+          await refresh();
+        }
+        if (!found.length) notes.push('Aucune image DICOM lisible');
+        else if (!fresh.length) notes.push('Déjà dans la bibliothèque');
+      } else if (!tpacks.length) notes.push('Aucun examen dans ces fichiers');
+    } catch (err) {
+      notes.push(err instanceof Error ? err.message : 'Import impossible');
     }
     await refresh();
-    setStatus(bad ? `${plural(bad, 'fichier')} illisible${bad > 1 ? 's' : ''}` : null);
+    setStatus(notes.join(' · ') || null);
+  };
+  const add = (list: File[]) => {
+    if (!list.length) return Promise.resolve();
+    return importAll(
+      list.map((file) => {
+        const path = (file.webkitRelativePath || '').split('/');
+        return { file, folder: path.length > 2 ? path[1] : undefined };
+      })
+    );
   };
   const fromComputer = async (known: FileSystemDirectoryHandle | null) => {
     if (!supportsFileSystemAccessApi()) return directory.current?.click();
+    let list: FoundFile[];
     try {
-      await connectAndScanLocalDirectory(known, (n, t) => setStatus(`Import ${n} sur ${t}`));
-      await refresh();
+      setStatus('Lecture du dossier…');
+      list = await readLocalDirectory(known);
     } catch {
-      // Sélection annulée.
+      return setStatus(null); // Sélection annulée.
     }
-    setStatus(null);
+    await importAll(list);
   };
 
   const open = async (c: Exam) => {
@@ -237,7 +271,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
 
   return (
     <div className="lib">
-      <input ref={files} type="file" multiple accept=".tpack,.zip" className="hidden" onChange={(e) => { void add([...(e.target.files ?? [])]); e.target.value = ''; }} />
+      <input ref={files} type="file" multiple className="hidden" onChange={(e) => { void add([...(e.target.files ?? [])]); e.target.value = ''; }} />
       <input
         ref={directory}
         type="file"
@@ -272,7 +306,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
           e.preventDefault();
           e.stopPropagation();
           setOver(null);
-          void add([...e.dataTransfer.files]);
+          void droppedFiles(e.dataTransfer).then(add);
         }}
       >
         <header className="lib-head">
@@ -284,6 +318,11 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
                 onClick={async () => { const n = place.name; const kept = count(place); await changeFolder(n); goTo(kept ? { kind: 'loose' } : { kind: 'all' }); await refresh(); }}><Trash2 /></button>
             </>
           )}
+          <div className="lib-format" role="group" aria-label="Format">
+            {([['all', 'Tous'], ['dicom', 'DICOM'], ['tpack', 'TPack']] as const).map(([f, l]) => (
+              <button key={f} type="button" aria-pressed={format === f} onClick={() => setFormat(f)}>{l}</button>
+            ))}
+          </div>
           <label className="lib-search">
             <Search />
             <input type="search" value={query} placeholder="Rechercher" aria-label="Rechercher" onChange={(e) => setQuery(e.target.value)} />
@@ -344,7 +383,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
           {exams && shown.length === 0 && (
             <div className="lib-empty">
               {words.length ? <Search /> : <Folder />}
-              <p>{words.length ? 'Aucun examen ne correspond' : place.kind === 'folder' ? 'Dossier vide. Glissez-y des examens ou des fichiers .tpack.' : 'Aucun examen. Glissez ici vos fichiers .tpack.'}</p>
+              <p>{words.length ? 'Aucun examen ne correspond' : place.kind === 'folder' ? 'Dossier vide. Glissez-y des examens ou des fichiers.' : format !== 'all' ? 'Aucun examen de ce format' : 'Aucun examen. Glissez ici un dossier DICOM ou des fichiers .tpack.'}</p>
             </div>
           )}
         </div>
@@ -354,7 +393,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
         <Floating key={menu.kind} x={menu.x} y={menu.y} className="menu" onClose={() => setMenu(null)}>
           {menu.kind === 'import' && (
             <>
-              <button type="button" onClick={() => { setMenu(null); files.current?.click(); }}><FileUp /><span>Fichiers .tpack</span></button>
+              <button type="button" onClick={() => { setMenu(null); files.current?.click(); }}><FileUp /><span>Fichiers</span></button>
               <button type="button" onClick={() => { setMenu(null); void fromComputer(null); }}><HardDrive /><span>Dossier de l’ordinateur</span></button>
               {source && <button type="button" onClick={() => { setMenu(null); void fromComputer(source); }}><RefreshCw /><span>Actualiser « {source.name} »</span></button>}
               <button type="button" onClick={() => { setMenu(null); setDialog({ kind: 'drive' }); }}><Cloud /><span>Google Drive</span></button>

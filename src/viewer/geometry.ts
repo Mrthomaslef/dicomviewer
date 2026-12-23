@@ -95,24 +95,40 @@ export interface SeriesGeometry {
   v: Vec3;
   /** Centre du premier pixel de chaque coupe. */
   positions: Vec3[];
-  /** Vecteur d'une coupe à la suivante, si l'empilement est régulier (donc utilisable en volume). */
+  /** Empilement utilisable en volume : coupes triées, sans doublon, avec leur position en mm le long de l'axe. */
+  stack?: { index: number[]; t: number[]; base: Vec3 };
+  /** Vecteur d'une coupe à la suivante dans ce volume. */
   step?: Vec3;
+  /** Il manque des coupes : ces zones resteront noires. */
+  holes?: boolean;
   sx: number;
   sy: number;
   /** Pourquoi le volume est impossible. */
   noVolume?: string;
 }
 
-const uniformStep = (p: Vec3[]): Vec3 | undefined => {
-  if (p.length < 2) return undefined;
-  const step = mul(sub(p[p.length - 1], p[0]), 1 / (p.length - 1));
-  const l = len(step);
-  if (l < 0.05) return undefined;
-  for (let i = 1; i < p.length; i++) {
-    if (len(sub(p[i], add(p[0], step, i))) > Math.max(0.12, 0.2 * l)) return undefined;
-  }
-  return step;
-};
+const MIN_SLICES = 5;
+
+/**
+ * Trie les coupes le long de l'axe et mesure leur écart habituel. Accepte les doublons, un ordre quelconque
+ * et des coupes manquantes ; refuse seulement ce qui ne forme pas un bloc (coupes en éventail ou décalées).
+ */
+function stackOf(p: Vec3[], normal: Vec3): Pick<SeriesGeometry, 'stack' | 'step' | 'holes'> | string {
+  const along = p.map((q, i) => ({ i, t: dot(sub(q, p[0]), normal) })).sort((a, b) => a.t - b.t || a.i - b.i);
+  const kept = along.filter((x, k) => k === 0 || x.t - along[k - 1].t > 0.05);
+  if (kept.length < MIN_SLICES) return 'Trop peu de coupes';
+  const base = p[kept[0].i];
+  const span = sub(p[kept[kept.length - 1].i], base);
+  const axis = unit(span);
+  if (dot(axis, normal) < 0.5) return 'Coupes en éventail';
+  const t = kept.map((x) => dot(sub(p[x.i], base), axis));
+  if (kept.some((x, k) => len(sub(p[x.i], add(base, axis, t[k]))) > 1.5)) return 'Coupes en éventail';
+  const gaps = t.slice(1).map((x, k) => x - t[k]);
+  const gap = [...gaps].sort((a, b) => a - b)[gaps.length >> 1];
+  return { stack: { index: kept.map((x) => x.i), t, base }, step: mul(axis, gap), holes: gaps.some((g) => g > MAX_BRIDGE * gap) };
+}
+/** Au-delà de cet écart (en coupes habituelles), on n'invente pas d'image entre deux coupes. */
+export const MAX_BRIDGE = 1.9;
 
 export function geometryOf(s: SeriesManifest, cal: Calibration): SeriesGeometry | { noVolume: string } {
   if (cal.kind !== 'patient') {
@@ -149,11 +165,12 @@ export function geometryOf(s: SeriesManifest, cal: Calibration): SeriesGeometry 
     sx: cal.sx,
     sy: cal.sy,
   };
-  if (s.sliceCount < 8) geo.noVolume = 'Trop peu de coupes';
+  if (s.sliceCount < MIN_SLICES) geo.noVolume = 'Trop peu de coupes';
   else if (s.modality !== 'CT' && s.modality !== 'MR') geo.noVolume = 'Radiographie : pas de volume';
   else {
-    geo.step = uniformStep(positions);
-    if (!geo.step) geo.noVolume = 'Coupes irrégulièrement espacées';
+    const found = stackOf(positions, unit(cross(u, v)));
+    if (typeof found === 'string') geo.noVolume = found;
+    else Object.assign(geo, found);
   }
   return geo;
 }

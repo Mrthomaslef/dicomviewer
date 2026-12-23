@@ -75,6 +75,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
   const image = useRef<HTMLCanvasElement>(document.createElement('canvas'));
   const buffer = useRef<PixelBuffer | null>(null);
   const painted = useRef('');
+  const shownPlace = useRef('');
   const live = useRef(props);
   live.current = props;
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -121,13 +122,13 @@ export const Viewport = React.memo(function Viewport(props: Props) {
     let stop = false;
     (async () => {
       const f = archive.frames;
-      await f.load(view.seriesId, view.windowKey, view.slice);
+      await f.warm(view.seriesId, view.windowKey, view.slice);
       for (let d = 1; d < s.sliceCount && !stop; d++) {
         if (d * 2 * s.width * s.height > f.budget * 0.6) break;
         await Promise.all(
           [view.slice + d, view.slice - d]
             .filter((i) => i >= 0 && i < s.sliceCount)
-            .map((i) => f.load(view.seriesId, view.windowKey, i))
+            .map((i) => f.warm(view.seriesId, view.windowKey, i))
         );
       }
     })();
@@ -205,17 +206,23 @@ export const Viewport = React.memo(function Viewport(props: Props) {
     ctx.fillRect(0, 0, W, H);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const got = pixels();
-    if (got) {
-      buffer.current = got.buf;
-      const key = `${got.buf.key}|${wl.c}|${wl.w}|${view.invert}`;
-      if (painted.current !== key) {
-        paintPixels(image.current, got.buf, wl, view.invert, got.rgba);
-        painted.current = key;
+    const place = `${view.seriesId}|${Boolean(view.mpr)}`;
+    // Coupe pas encore lue : la précédente reste affichée quelques millisecondes, plutôt qu'un clignotement.
+    const waiting = !got && buffer.current && shownPlace.current === place && !archive.frames.isBroken(view.seriesId, view.slice);
+    if (got || waiting) {
+      if (got) {
+        buffer.current = got.buf;
+        shownPlace.current = place;
+        const key = `${got.buf.key}|${wl.c}|${wl.w}|${view.invert}`;
+        if (painted.current !== key) {
+          paintPixels(image.current, got.buf, wl, view.invert, got.rgba);
+          painted.current = key;
+        }
       }
       const [x0, y0] = t.toScreen(0, 0);
       const [x1, y1] = t.toScreen(plane.W, 0);
       const [x2, y2] = t.toScreen(0, plane.H);
-      const { W: bw, H: bh } = got.buf;
+      const { W: bw, H: bh } = buffer.current!;
       ctx.save();
       ctx.transform((x1 - x0) / bw, (y1 - y0) / bw, (x2 - x0) / bh, (y2 - y0) / bh, x0, y0);
       ctx.imageSmoothingEnabled = true;
@@ -783,6 +790,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
       <canvas ref={canvas} />
       {!props.single && <div className={`vp-frame ${active ? 'on' : ''}`} style={props.color ? { borderColor: props.color } : undefined} />}
       {dropping && <div className="vp-drop" />}
+      {!inMpr && archive.frames.isBroken(view.seriesId, view.slice) && <div className="vp-broken">Image illisible</div>}
       <ul className="sr" aria-label="Mesures">
         {props.graphics.filter((g) => g.key === graphicKey(view)).map((g) => (
           <li key={g.id}>{graphicLines(g, plane, buffer.current, domain).join(' ; ')}</li>

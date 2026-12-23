@@ -5,7 +5,7 @@ import {
   Pause, PanelLeft, Play, Rotate3d, RotateCcw, RotateCw, Ruler, Save, Scaling, Spline, Square, Trash2, Type,
   Undo2, Axis3d, X,
 } from 'lucide-react';
-import { LoadedTPackArchive, loadTPackFromFile } from '../core/tpackLoader';
+import { LoadedTPackArchive } from '../core/tpackLoader';
 import { SeriesManifest } from '../types/manifest';
 import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
 import { Graphic, MprState, PackModel, Tool, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
@@ -18,7 +18,6 @@ import '../viewer/viewer.css';
 
 interface TPackViewerProps {
   archive: LoadedTPackArchive;
-  onLoadNewArchive: (newArchive: LoadedTPackArchive) => void;
   /** Intégré dans un site qui affiche déjà le volet clinique : on ne le duplique pas. */
   embedded?: boolean;
 }
@@ -72,7 +71,7 @@ const idOf = (a: LoadedTPackArchive) => {
 /** Un lecteur neuf par fichier : aucun réglage ni mesure ne passe d'un cas à l'autre. */
 export const TPackViewer: React.FC<TPackViewerProps> = (p) => <Workstation key={idOf(p.archive)} {...p} />;
 
-const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, embedded }) => {
+const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const model = useMemo(() => new PackModel(archive), [archive]);
   const { series } = model;
   const root = useRef<HTMLDivElement>(null);
@@ -501,8 +500,9 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     [model]
   );
   const warnVolume = useCallback(
-    (vol: Volume) => {
-      if (vol.gap > 2.5) say(`Coupes tous les ${vol.gap.toFixed(1).replace('.', ',')} mm : reconstruction grossière`);
+    (vol: Volume, holes?: boolean) => {
+      if (holes) say('Coupes manquantes : ces zones restent noires');
+      else if (vol.gap > 2.5) say(`Coupes tous les ${vol.gap.toFixed(1).replace('.', ',')} mm : reconstruction grossière`);
     },
     [say]
   );
@@ -537,7 +537,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         const order = [main, ...(['ax', 'sag', 'cor'] as Plane[]).filter((p) => p !== main)];
         desk = { views: order.map((role) => ({ ...clean, mpr: { role, center, ...PLANE_AXES[role] } })), layout: 'mpr', active: 0, maxed: null, tool: 'pointer' };
       }
-      warnVolume(vol);
+      warnVolume(vol, geo.holes);
     }
     store();
     const id = replace ?? ++tabCount.current;
@@ -602,7 +602,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       ctl.patch(i, { ...square, mpr: { role: 'free', center: now.mpr?.center ?? centerOf(now), ...PLANE_AXES[role] } });
       setCine((c) => (c === i ? null : c));
       setTool((t) => (t === 'swivel' ? 'pointer' : t));
-      if (!now.mpr) warnVolume(vol);
+      if (!now.mpr) warnVolume(vol, model.geometry(v.seriesId)?.holes);
     },
     [centerOf, ctl, ensureVolume, model, say, sliceAt, warnVolume]
   );
@@ -887,8 +887,9 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       if (!v || v.mpr) return setCine(null);
       const n = model.manifest(v.seriesId).sliceCount;
       const next = (v.slice + 1) % n;
-      if (archive.frames.hasHd(v.seriesId) || archive.frames.peek(v.seriesId, v.windowKey, next)) ctl.goTo(cine, next);
-      else void archive.frames.load(v.seriesId, v.windowKey, next);
+      const ready = archive.frames.hasHd(v.seriesId) ? archive.frames.hd(v.seriesId, next) : archive.frames.peek(v.seriesId, v.windowKey, next);
+      if (ready || archive.frames.isBroken(v.seriesId, next)) ctl.goTo(cine, next);
+      else void archive.frames.warm(v.seriesId, v.windowKey, next);
     }, 1000 / fps);
     return () => clearInterval(id);
   }, [archive, cine, ctl, fps, model]);
@@ -963,18 +964,6 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       className={`ws ${strip && series.length > 1 ? 'with-strip' : ''}`}
       data-no-ptr
       onClickCapture={(e) => (e.target as HTMLElement).closest('button')?.blur()}
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const file = e.dataTransfer.files?.[0];
-        if (!file) return;
-        try {
-          onLoadNewArchive(await loadTPackFromFile(file));
-        } catch (err) {
-          say(err instanceof Error ? err.message : 'Fichier illisible');
-        }
-      }}
     >
       <div className={`tabs ${tabs.length > 1 ? 'many' : ''}`} role="tablist" aria-label="Modes">
         {tabs.map((t) => (

@@ -89,7 +89,7 @@ await app.close();
 offer({ build: base + 3, minShell: '99.0.0', title: 'X' });
 app = await start2();
 p = await app.firstWindow();
-check('version complète signalée si nécessaire', await seen(p.getByRole('button', { name: 'Nouvelle version' }), 15000));
+check('version complète signalée si nécessaire', await seen(p.getByRole('button', { name: 'Mettre à jour' }), 15000));
 await app.close();
 again.close();
 again.closeAllConnections();

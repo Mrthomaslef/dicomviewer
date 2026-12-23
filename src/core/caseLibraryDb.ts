@@ -27,6 +27,8 @@ export interface StoredPedagogicalCase {
   customTitle?: string;
   /** Vignette JPEG (data URL). */
   thumb?: string;
+  /** Format d'origine. Absent : .tpack. */
+  format?: 'dicom' | 'tpack';
 }
 
 const DB_NAME = 'tpack_pedagogical_library_v1';
@@ -126,7 +128,8 @@ export async function importTPack(
   bytes: Uint8Array,
   fileName: string,
   origin: 'local' | 'drive',
-  folder?: string
+  folder?: string,
+  format: 'dicom' | 'tpack' = 'tpack'
 ): Promise<StoredPedagogicalCase> {
   const { manifest: m, frames } = await loadTPackFromBuffer(bytes);
   frames.dispose();
@@ -147,6 +150,7 @@ export async function importTPack(
     source: 'indexeddb',
     origin,
     folder,
+    format,
     tpackBytes: bytes,
     manifest: m,
   };

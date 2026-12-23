@@ -68,7 +68,8 @@ class Interface {
     };
     const text = (await get('update.json')).toString('utf8');
     const info = this.info(text);
-    if (info.build <= this.build) return null;
+    this.latest = info;
+    if (info.build <= this.build) return info.shell && newer(info.shell, this.shell) ? { full: true, build: info.build } : null;
     if (newer(info.minShell, this.shell)) return { full: true, build: info.build };
     if (this.next?.build !== info.build) {
       const bundle = await get('interface.bin');
@@ -93,4 +94,25 @@ class Interface {
     this.build = this.packagedBuild;
   }
 }
-module.exports = { Interface };
+/** Télécharge l'installeur dans `target` et vérifie son empreinte, elle-même signée avec la mise à jour. */
+async function download(fetch, url, sha256, target, onProgress) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const total = Number(r.headers.get('content-length')) || 0;
+  const hash = crypto.createHash('sha256');
+  const out = fs.createWriteStream(target);
+  let got = 0;
+  for await (const chunk of r.body) {
+    hash.update(chunk);
+    got += chunk.length;
+    if (!out.write(chunk)) await new Promise((ok) => out.once('drain', ok));
+    if (total) onProgress(Math.min(0.99, got / total));
+  }
+  await new Promise((ok, no) => out.end((e) => (e ? no(e) : ok())));
+  if (hash.digest('hex') !== sha256) {
+    fs.rmSync(target, { force: true });
+    throw new Error('Fichier incomplet');
+  }
+}
+
+module.exports = { Interface, download };

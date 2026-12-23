@@ -20,6 +20,8 @@ export interface LoadedTPackArchive {
   frames: FrameStore;
   archiveByteSize: number;
   rawBytes?: Uint8Array;
+  /** Fichiers DICOM lus directement, sans conversion. */
+  dicom?: boolean;
 }
 
 const isSmallDevice = () =>
@@ -36,11 +38,12 @@ export class FrameStore {
   private listeners = new Set<() => void>();
   private canvas: HTMLCanvasElement | null = null;
   private disposed = false;
+  private broken = new Set<string>();
   readonly budget = (isSmallDevice() ? 110 : 420) * 1024 * 1024;
 
   constructor(
     private files: Record<string, Uint8Array>,
-    private series: Record<string, SeriesManifest>
+    protected series: Record<string, SeriesManifest>
   ) {}
 
   private bytesFor(seriesId: string, win: string, idx: number): Uint8Array | undefined {
@@ -73,6 +76,7 @@ export class FrameStore {
     const job = this.decode(seriesId, win, idx)
       .then((frame) => {
         this.pending.delete(key);
+        if (!frame) this.markBroken(seriesId, idx);
         if (frame && !this.disposed) {
           this.cache.set(key, frame);
           this.bytes += frame.gray.byteLength + (frame.rgba?.byteLength ?? 0);
@@ -87,13 +91,14 @@ export class FrameStore {
       })
       .catch(() => {
         this.pending.delete(key);
+        this.markBroken(seriesId, idx);
         return null;
       });
     this.pending.set(key, job);
     return job;
   }
 
-  private async decode(seriesId: string, win: string, idx: number): Promise<Frame | null> {
+  protected async decode(seriesId: string, win: string, idx: number): Promise<Frame | null> {
     const bytes = this.bytesFor(seriesId, win, idx);
     if (!bytes) return null;
     const bmp = await createImageBitmap(new Blob([bytes as BlobPart], { type: 'image/webp' }));
@@ -124,19 +129,59 @@ export class FrameStore {
     const s = this.series[seriesId];
     if (!s?.hd || idx < 0 || idx >= s.sliceCount) return undefined;
     const key = `${seriesId}|${idx}`;
-    const hit = this.hdCache.get(key);
+    const hit = this.cachedHd(key);
     if (hit) return hit;
     const raw = this.files[`${s.hd.folderPath}/${String(s.slices[idx].index ?? idx).padStart(3, '0')}.bin`];
     if (!raw) return undefined;
     const out = decodeI16Delta(raw, s.width, s.height);
+    this.keepHd(key, out);
+    return out;
+  }
+
+  /** Comme `hd`, pour les sources qui se lisent en différé. */
+  async loadHd(seriesId: string, idx: number): Promise<Int16Array | undefined> {
+    return this.hd(seriesId, idx);
+  }
+
+  /** Prépare une coupe voisine de celle affichée. */
+  warm(seriesId: string, win: string, idx: number): Promise<unknown> {
+    return this.load(seriesId, win, idx);
+  }
+
+  /** Image définitivement illisible : à dire, au lieu de laisser la précédente à l'écran. */
+  isBroken(seriesId: string, idx: number): boolean {
+    return this.broken.has(`${seriesId}|${idx}`);
+  }
+  protected markBroken(seriesId: string, idx: number) {
+    this.broken.add(`${seriesId}|${idx}`);
+    this.notify();
+  }
+
+  protected notify() {
+    if (!this.disposed) this.listeners.forEach((l) => l());
+  }
+
+  /** Garde des valeurs d'origine dans la limite du budget. */
+  protected keepHd(key: string, out: Int16Array) {
+    if (this.disposed || this.hdCache.has(key)) return;
     this.hdCache.set(key, out);
     this.hdBytes += out.byteLength;
     for (const [k, old] of this.hdCache) {
-      if (this.hdBytes <= this.budget / 2 || k === key) break;
+      if (this.hdBytes <= this.hdBudget || k === key) break;
       this.hdCache.delete(k);
       this.hdBytes -= old.byteLength;
     }
-    return out;
+  }
+  protected cachedHd(key: string): Int16Array | undefined {
+    const hit = this.hdCache.get(key);
+    if (hit) {
+      this.hdCache.delete(key);
+      this.hdCache.set(key, hit);
+    }
+    return hit;
+  }
+  protected get hdBudget() {
+    return this.budget / 2;
   }
 
   subscribe(fn: () => void): () => void {

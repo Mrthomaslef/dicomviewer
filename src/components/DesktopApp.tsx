@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, RefreshCw } from 'lucide-react';
+import { Download, FileUp, FolderOpen, RefreshCw } from 'lucide-react';
 import { LoadedTPackArchive } from '../core/tpackLoader';
 
 const LATEST = 'https://github.com/Mrthomaslef/dicomviewer/releases/latest/download/';
@@ -77,24 +77,89 @@ export const InstallButton: React.FC = () => {
   );
 };
 
-/** Dans l'application : apparaît seulement quand une mise à jour est prête. */
+/** Ouvrir des fichiers ou un dossier entier (les examens DICOM en contiennent des centaines). */
+export const OpenButton: React.FC<{ onFiles(): void; onFolder(): void }> = ({ onFiles, onFolder }) => {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: PointerEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
+    window.addEventListener('pointerdown', close);
+    return () => window.removeEventListener('pointerdown', close);
+  }, [open]);
+  const pick = (f: () => void) => () => {
+    setOpen(false);
+    f();
+  };
+  const row = 'flex w-full items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-slate-100 cursor-pointer';
+  return (
+    <div ref={box} className="relative">
+      <button
+        type="button"
+        aria-label="Ouvrir"
+        aria-expanded={open}
+        onClick={() => (matchMedia('(pointer: coarse)').matches ? onFiles() : setOpen((x) => !x))}
+        className={`${pill} bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-200 hover:text-cyan-300`}
+      >
+        <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
+        <span className="hidden sm:inline">Ouvrir</span>
+      </button>
+      {open && (
+        <div className="absolute right-0 top-full mt-2 w-44 p-1.5 rounded-xl bg-[#191d23] border border-[#323945] shadow-2xl z-50">
+          <button type="button" className={row} onClick={pick(onFiles)}><FileUp className="w-4 h-4 text-slate-400" />Fichiers</button>
+          <button type="button" className={row} onClick={pick(onFolder)}><FolderOpen className="w-4 h-4 text-slate-400" />Dossier</button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/** Dans l'application : recherche les mises à jour, puis les installe. */
 export const UpdateButton: React.FC<{ archive: LoadedTPackArchive | null }> = ({ archive }) => {
-  const [info, setInfo] = useState<{ full: boolean } | null>(null);
-  useEffect(() => window.tpackDesktop?.onUpdate?.(setInfo), []);
-  if (!info) return null;
+  const desktop = window.tpackDesktop;
+  const [ready, setReady] = useState<{ full: boolean } | null>(null);
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    desktop?.onUpdate?.(setReady);
+    desktop?.onUpdateProgress?.((r) => {
+      setBusy(r >= 0 && r < 1);
+      setNote(r < 0 ? 'Échec, réessayez' : `Téléchargement ${Math.round(r * 100)} %`);
+    });
+  }, [desktop]);
+  if (!desktop) return null;
+  // Application installée avant la 2.2 : elle ne sait pas se remplacer elle-même.
+  const old = !desktop.checkUpdate;
+  const act = async () => {
+    if (ready || old) {
+      setBusy(!old);
+      if (ready || !old) desktop.applyUpdate?.(archive?.rawBytes ? { name: archive.manifest.caseId, bytes: archive.rawBytes } : undefined);
+      else window.open(LATEST + (computer() === 'mac' ? FILES.mac.file : FILES.win.file));
+      return;
+    }
+    setBusy(true);
+    setNote('Recherche…');
+    const r = await desktop.checkUpdate!();
+    setBusy(false);
+    if (r.state === 'ready') {
+      setReady({ full: Boolean(r.full) });
+      setNote('');
+    } else {
+      setNote(r.state === 'current' ? `À jour (${r.version})` : 'Pas de connexion');
+      setTimeout(() => setNote(''), 4000);
+    }
+  };
+  const hot = Boolean(ready) || old;
   return (
     <button
       type="button"
-      onClick={() =>
-        window.tpackDesktop?.applyUpdate?.(
-          archive?.rawBytes ? { name: archive.manifest.caseId, bytes: archive.rawBytes } : undefined
-        )
-      }
-      title={info.full ? 'Télécharger la nouvelle version' : 'L’examen ouvert est conservé, pas les mesures en cours'}
-      className={`${pill} bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-slate-950 font-semibold`}
+      disabled={busy}
+      onClick={() => void act()}
+      title={hot ? 'Les mesures en cours ne sont pas conservées' : 'Rechercher une mise à jour'}
+      className={`${pill} ${hot ? 'bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-slate-950 font-semibold' : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-200'}`}
     >
-      <RefreshCw className="w-3.5 h-3.5" />
-      {info.full ? 'Nouvelle version' : 'Mettre à jour'}
+      <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+      {note || (old && !ready ? 'Nouvelle version' : hot ? 'Mettre à jour' : 'Mises à jour')}
     </button>
   );
 };

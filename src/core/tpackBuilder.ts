@@ -7,6 +7,7 @@ import {
   WindowPresetConfig,
 } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice } from './dicomReader';
+import type { LoadedTPackArchive } from './tpackLoader';
 import type { WorkerEncodeRequest, WorkerEncodeResponse } from './webpEncoder.worker';
 
 export interface StudioSeriesBuildOptions {
@@ -603,4 +604,36 @@ export async function buildTPackArchive(
 
   // Compression ZIP ultra-rapide en mémoire vive (level 0 pour les .webp déjà compressés, mais manifest compressé)
   return zipSync(zipFiles, { level: 1 });
+}
+
+/** Écrit un examen ouvert en .tpack : images 8 bits de la fenêtre d'origine et valeurs d'origine. */
+export async function writeTPack(exam: LoadedTPackArchive, onProgress?: (ratio: number) => void): Promise<Uint8Array> {
+  const files: Record<string, Uint8Array> = {};
+  const total = exam.manifest.series.reduce((n, s) => n + s.sliceCount, 0);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d')!;
+  let done = 0;
+  for (const s of exam.manifest.series) {
+    canvas.width = s.width;
+    canvas.height = s.height;
+    const img = ctx.createImageData(s.width, s.height);
+    const w = s.availableWindows[0];
+    for (let k = 0; k < s.sliceCount; k++) {
+      const name = String(k).padStart(3, '0');
+      const [px, frame] = [await exam.frames.loadHd(s.id, k), await exam.frames.load(s.id, w.key, k)];
+      if (!px || !frame) throw new Error(`Image ${k + 1} de « ${s.description} » illisible`);
+      for (let i = 0, j = 0; i < frame.gray.length; i++, j += 4) {
+        img.data[j] = img.data[j + 1] = img.data[j + 2] = frame.gray[i];
+        img.data[j + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/webp', 0.8));
+      if (!blob) throw new Error('Image impossible à enregistrer');
+      files[`${w.folderPath}/${name}.webp`] = new Uint8Array(await blob.arrayBuffer());
+      files[`${s.hd!.folderPath}/${name}.bin`] = encodeI16Delta(px, s.width, s.height);
+      onProgress?.(++done / total);
+    }
+  }
+  files['manifest.json'] = strToU8(JSON.stringify(exam.manifest));
+  return zipSync(files, { level: 0 });
 }

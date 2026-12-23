@@ -54,6 +54,14 @@ jobs:
           $id = (Get-ItemProperty 'HKCU:\Software\Classes\.tpack' -ErrorAction Stop).'(default)'
           if (-not $id) { throw 'Double-clic sur .tpack non associé' }
           Write-Host " ok  .tpack associé à $id"
+      - name: Tester le remplacement complet de l'application installée
+        shell: pwsh
+        env:
+          TPACK_UPDATE_KEY: ${{ secrets.TPACK_UPDATE_KEY }}
+        run: |
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'TPack PACS.exe' | Select-Object -First 1
+          node test/selfupdate.mjs $exe.FullName out/TPack-PACS-Windows.exe
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         with:
           name: capture-windows

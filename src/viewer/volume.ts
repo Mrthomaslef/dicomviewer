@@ -1,5 +1,5 @@
 import { LoadedTPackArchive } from '../core/tpackLoader';
-import { SeriesGeometry, Vec3, add, cross, dot, len, mul, sub, unit } from './geometry';
+import { MAX_BRIDGE, SeriesGeometry, Vec3, add, cross, dot, len, mul, sub, unit } from './geometry';
 
 export type SlabMode = 'none' | 'mip' | 'minip' | 'avg';
 
@@ -28,7 +28,9 @@ export async function buildVolume(
   onProgress: (ratio: number) => void
 ): Promise<Volume> {
   const s = archive.seriesMap[seriesId].manifest;
-  const nz = s.sliceCount;
+  const { index, t, base } = geo.stack!;
+  const gap = len(geo.step!);
+  const nz = Math.round(t[t.length - 1] / gap) + 1;
   const hd = archive.frames.hasHd(seriesId);
   // Divise la matrice par 2 au-delà de ~180 Mo pour rester utilisable sur iPhone / iPad.
   const bytes = s.width * s.height * nz * (hd ? 2 : 1);
@@ -39,29 +41,54 @@ export async function buildVolume(
   const data = hd ? new Int16Array(plane * nz) : new Uint8Array(plane * nz);
   let min = hd ? 32767 : 0;
   let last = performance.now();
+  const read = async (i: number): Promise<Uint8Array | Int16Array> => {
+    const src = hd ? await archive.frames.loadHd(seriesId, i) : (await archive.frames.load(seriesId, windowKey, i))?.gray;
+    if (!src || src.length !== s.width * s.height) throw new Error(`Coupe ${i + 1} illisible`);
+    if (f === 1) return src;
+    const out = hd ? new Int16Array(plane) : new Uint8Array(plane);
+    for (let y = 0; y < ny; y++)
+      for (let x = 0; x < nx; x++) {
+        const a = y * 2 * s.width + x * 2;
+        out[y * nx + x] = (src[a] + src[a + 1] + src[a + s.width] + src[a + s.width + 1]) >> 2;
+      }
+    return out;
+  };
+  // Deux coupes encadrantes suffisent : on avance avec l'empilement.
+  let at = 0;
+  let low = await read(index[0]);
+  let high = low;
+  let lowAt = 0;
+  let highAt = 0;
+  const blank: number[] = [];
   for (let k = 0; k < nz; k++) {
-    const src = hd
-      ? archive.frames.hd(seriesId, k)
-      : (await archive.frames.load(seriesId, windowKey, k))?.gray;
-    if (!src || src.length !== s.width * s.height) throw new Error(`Coupe ${k + 1} illisible`);
-    if (f === 1) data.set(src, k * plane);
-    else {
-      for (let y = 0; y < ny; y++)
-        for (let x = 0; x < nx; x++) {
-          const a = y * 2 * s.width + x * 2;
-          data[k * plane + y * nx + x] = (src[a] + src[a + 1] + src[a + s.width] + src[a + s.width + 1]) >> 2;
-        }
+    const z = k * gap;
+    while (at < t.length - 1 && t[at + 1] <= z + 0.02 * gap) at++;
+    if (lowAt !== at) {
+      low = highAt === at ? high : await read(index[at]);
+      lowAt = at;
     }
-    if (hd) for (let i = 0; i < src.length; i += 7) if (src[i] < min) min = src[i];
+    const rest = z - t[at];
+    if (Math.abs(rest) <= 0.02 * gap || at === t.length - 1) data.set(low, k * plane);
+    else if (t[at + 1] - t[at] <= MAX_BRIDGE * gap) {
+      if (highAt !== at + 1) {
+        high = await read(index[at + 1]);
+        highAt = at + 1;
+      }
+      const w = rest / (t[at + 1] - t[at]);
+      const o = k * plane;
+      for (let i = 0; i < plane; i++) data[o + i] = Math.round(low[i] + (high[i] - low[i]) * w);
+    } else blank.push(k);
+    if (hd) for (let i = 0; i < plane; i += 7) if (low[i] < min) min = low[i];
     if (performance.now() - last > 30) {
       onProgress((k + 1) / nz);
       await new Promise((r) => setTimeout(r));
       last = performance.now();
     }
   }
+  for (const k of blank) data.fill(min, k * plane, (k + 1) * plane);
   const sx = geo.sx * f;
   const sy = geo.sy * f;
-  const origin = add(add(geo.positions[0], geo.u, ((f - 1) / 2) * geo.sx), geo.v, ((f - 1) / 2) * geo.sy);
+  const origin = add(add(base, geo.u, ((f - 1) / 2) * geo.sx), geo.v, ((f - 1) / 2) * geo.sy);
   const a = mul(geo.u, sx);
   const b = mul(geo.v, sy);
   const c = geo.step!;

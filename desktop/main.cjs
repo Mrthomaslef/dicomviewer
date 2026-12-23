@@ -1,10 +1,11 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, net, protocol, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
-const { Interface } = require('./updater.cjs');
+const { spawn, execFileSync } = require('node:child_process');
+const { Interface, download } = require('./updater.cjs');
 
 const WEB = path.join(__dirname, 'web');
-const DOWNLOAD = 'https://github.com/Mrthomaslef/dicomviewer/releases/latest/download/';
+const DOWNLOAD = process.env.TPACK_DOWNLOAD_URL || 'https://github.com/Mrthomaslef/dicomviewer/releases/latest/download/';
 const INSTALLER =
   process.platform === 'darwin' ? 'TPack-PACS-Mac.dmg' : process.env.PORTABLE_EXECUTABLE_FILE ? 'TPack-PACS-Windows-portable.exe' : 'TPack-PACS-Windows.exe';
 // L'adresse ne change que pour les tests automatiques, et la signature reste exigée.
@@ -24,7 +25,22 @@ protocol.registerSchemesAsPrivileged([
 
 if (!app.requestSingleInstanceLock()) app.quit();
 
-const tpackIn = (argv) => argv.filter((a) => /\.tpack$/i.test(a) && fs.existsSync(a)).map((a) => path.resolve(a));
+const tpackIn = (argv) => argv.filter((a) => /\.(tpack|dcm|dicom)$/i.test(a) && fs.existsSync(a)).map((a) => path.resolve(a));
+
+/** Fichiers choisis par l'utilisateur, servis à la page par leur numéro : elle n'accède à aucun autre chemin. */
+let offered = [];
+function offer(paths) {
+  const list = [];
+  const walk = (p, depth) => {
+    if (path.basename(p).startsWith('.')) return;
+    const st = fs.statSync(p);
+    if (st.isFile()) list.push(p);
+    else if (depth > 0) for (const f of fs.readdirSync(p)) walk(path.join(p, f), depth - 1);
+  };
+  for (const p of paths) walk(p, 8);
+  offered = list;
+  return list.map((p, i) => ({ name: path.basename(p), url: `tpack://app/fichier/${i}` }));
+}
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml',
@@ -40,6 +56,11 @@ async function openFile(file) {
   // Examen déjà en mémoire, rendu par la page avant une mise à jour.
   if (typeof file === 'object') return void win.webContents.send('open-file', file);
   try {
+    if (!/\.tpack$/i.test(file)) {
+      win.webContents.send('open-files', offer([file]));
+      if (win.isMinimized()) win.restore();
+      return void win.focus();
+    }
     const bytes = await fs.promises.readFile(file);
     win.webContents.send('open-file', { name: path.basename(file), bytes });
     if (win.isMinimized()) win.restore();
@@ -138,8 +159,10 @@ function buildMenu() {
         submenu: [{
           label: 'Ouvrir…', accelerator: 'Cmd+O',
           click: async () => {
-            const r = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'Examen TPack', extensions: ['tpack'] }] });
-            if (!r.canceled) void openFile(r.filePaths[0]);
+            const r = await dialog.showOpenDialog({ message: 'Examen DICOM ou .tpack', properties: ['openFile', 'openDirectory', 'multiSelections'] });
+            if (r.canceled) return;
+            if (r.filePaths.length === 1 && /\.tpack$/i.test(r.filePaths[0])) void openFile(r.filePaths[0]);
+            else win?.webContents.send('open-files', offer(r.filePaths));
           },
         }],
       },
@@ -174,10 +197,65 @@ ipcMain.on('ready', () => {
   files.slice(-1).forEach(openFile);
 });
 
+ipcMain.handle('update-check', async () => {
+  const version = `${app.getVersion()}.${ui.build}`;
+  try {
+    update = await ui.check();
+    return update ? { state: 'ready', full: update.full, version } : { state: 'current', version };
+  } catch {
+    return { state: 'offline', version };
+  }
+});
+
+/** Remplace l'application entière puis la relance. Si c'est impossible ici, ouvre le téléchargement. */
+async function replaceApp() {
+  const byHand = () => void shell.openExternal(DOWNLOAD + INSTALLER);
+  const known = ui.latest?.installers?.[INSTALLER];
+  const bundle = path.resolve(process.execPath, '../../..');
+  if (!known || process.env.PORTABLE_EXECUTABLE_FILE) return byHand();
+  if (isMac) {
+    if (!bundle.endsWith('.app') || /^\/Volumes\/|AppTranslocation/.test(bundle)) return byHand();
+    try {
+      fs.accessSync(path.dirname(bundle), fs.constants.W_OK);
+    } catch {
+      return byHand();
+    }
+  }
+  const progress = (r) => win?.webContents.send('update-progress', r);
+  const dir = fs.mkdtempSync(path.join(app.getPath('temp'), 'tpack-maj-'));
+  const file = path.join(dir, INSTALLER);
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  try {
+    progress(0);
+    await download((u) => net.fetch(u), DOWNLOAD + INSTALLER, known, file, progress);
+    if (isMac) {
+      const mount = path.join(dir, 'image');
+      const fresh = `${bundle}.nouveau`;
+      fs.rmSync(fresh, { recursive: true, force: true });
+      execFileSync('/usr/bin/hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, file]);
+      try {
+        execFileSync('/usr/bin/ditto', [path.join(mount, 'TPack PACS.app'), fresh]);
+      } finally {
+        execFileSync('/usr/bin/hdiutil', ['detach', '-force', mount]);
+      }
+      // L'ancienne version n'est effacée qu'une fois la nouvelle en place.
+      const script = 'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; mv "$2" "$2.ancien" && mv "$3" "$2" && rm -rf "$2.ancien" "$4"; open "$2"';
+      spawn('/bin/sh', ['-c', script, 'maj', String(process.pid), bundle, fresh, dir], { detached: true, stdio: 'ignore', env }).unref();
+    } else {
+      spawn(file, ['/S', '--force-run'], { detached: true, stdio: 'ignore', env }).unref();
+    }
+    app.quit();
+  } catch {
+    fs.rmSync(dir, { recursive: true, force: true });
+    progress(-1);
+  }
+}
+
 // La page affiche le bouton dès qu'elle est prête, même si la mise à jour a été trouvée avant.
 ipcMain.on('update-listening', () => update && win?.webContents.send('update', update));
 ipcMain.on('update-apply', (_e, exam) => {
-  if (update?.full) return void shell.openExternal(DOWNLOAD + INSTALLER);
+  if (update?.full) return void replaceApp();
   if (!ui.apply()) return;
   update = null;
   if (exam?.bytes) waiting = [exam];
@@ -197,6 +275,8 @@ app.whenReady().then(() => {
     const url = new URL(req.url);
     const rel = decodeURIComponent(url.pathname);
     // Le cache hors ligne du site web est inutile ici : tout est déjà sur l'ordinateur.
+    const wanted = /^\/fichier\/(\d+)$/.exec(rel);
+    if (wanted && url.host === 'app' && offered[wanted[1]]) return new Response(await fs.promises.readFile(offered[wanted[1]]));
     if (rel === '/registerSW.js') return new Response('', { headers: { 'content-type': 'text/javascript' } });
     const name = rel === '/' ? 'index.html' : rel.slice(1);
     const body = url.host === 'app' ? ui.read(name) : null;

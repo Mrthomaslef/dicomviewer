@@ -44,6 +44,15 @@ export interface ParsedDicomSlice {
   physicalPixels: Float32Array;
   minVal: number;
   maxVal: number;
+  /** Fichier d'origine et numéro d'image dans ce fichier, pour relire les pixels à la demande. */
+  file: File;
+  frame: number;
+  frameCount: number;
+  // Pour regrouper et écarter les copies. Jamais écrits dans un .tpack.
+  studyInstanceUID: string;
+  studyDescription: string;
+  studyDate: string;
+  patientKey: string;
 }
 
 export type AnatomicalPlane = 'AXIAL' | 'CORONAL' | 'SAGITTAL';
@@ -66,6 +75,9 @@ export interface ParsedDicomSeries {
   slices: ParsedDicomSlice[];
 }
 
+/** L'en-tête tient presque toujours dans les premiers 128 Ko. */
+const HEADER_BYTES = 128 * 1024;
+
 function parseNumberList(raw: string | undefined): number[] {
   if (!raw) return [];
   return raw
@@ -78,7 +90,12 @@ function parseNumberList(raw: string | undefined): number[] {
  * Recherche récursive d'un tag texte dans le DataSet racine ou dans les séquences
  * fonctionnelles Enhanced DICOM (SharedFunctionalGroupsSequence 5200,9229 / PerFrame 5200,9230).
  */
-function findDicomString(dataSet: dicomParser.DataSet, tag: string, maxDepth: number = 3): string | undefined {
+function findDicomString(
+  dataSet: dicomParser.DataSet,
+  tag: string,
+  maxDepth: number = 3,
+  frame: number = 0
+): string | undefined {
   const direct = dataSet.string(tag);
   if (direct !== undefined && direct.trim() !== '') {
     return direct;
@@ -86,13 +103,15 @@ function findDicomString(dataSet: dicomParser.DataSet, tag: string, maxDepth: nu
   if (maxDepth <= 0 || !dataSet.elements) return undefined;
 
   // Priorité aux séquences fonctionnelles standard Enhanced CT/MR
-  const prioritySeqTags = ['x52009229', 'x52009230', 'x00209113', 'x00209116', 'x00289110', 'x00289132'];
+  const prioritySeqTags = ['x52009230', 'x52009229', 'x00209113', 'x00209116', 'x00289110', 'x00289132', 'x00289145', 'x00189114'];
   for (const seqTag of prioritySeqTags) {
     const el = dataSet.elements[seqTag];
     if (el && el.items) {
-      for (const item of el.items) {
+      // Fichier multi-images : seul le groupe de l'image demandée compte.
+      const items = seqTag === 'x52009230' && el.items.length > frame ? [el.items[frame]] : el.items;
+      for (const item of items) {
         if (item.dataSet) {
-          const found = findDicomString(item.dataSet, tag, maxDepth - 1);
+          const found = findDicomString(item.dataSet, tag, maxDepth - 1, frame);
           if (found !== undefined) return found;
         }
       }
@@ -217,72 +236,114 @@ async function decodeEncapsulatedFrame(
   rows: number,
   columns: number,
   rescaleSlope: number,
-  rescaleIntercept: number
+  rescaleIntercept: number,
+  info: { frame: number; bitsAllocated: number; bitsStored: number; signed: boolean; syntax: string }
 ): Promise<{ physicalPixels: Float32Array; minVal: number; maxVal: number } | null> {
-  try {
-    let fragmentBytes: Uint8Array | null = null;
-    if (pixelDataElement.fragments && pixelDataElement.fragments.length > 0) {
-      const hasBasicOffsetTable =
-        pixelDataElement.basicOffsetTable && pixelDataElement.basicOffsetTable.length > 0;
-      if (hasBasicOffsetTable) {
-        fragmentBytes = dicomParser.readEncapsulatedImageFrame(dataSet, pixelDataElement, 0);
-      } else {
-        fragmentBytes = dicomParser.readEncapsulatedPixelDataFromFragments(
-          dataSet,
-          pixelDataElement,
-          0,
-          pixelDataElement.fragments.length
-        );
-      }
-    }
-    if (!fragmentBytes || fragmentBytes.byteLength === 0) return null;
+  const fragments = pixelDataElement.fragments ?? [];
+  if (fragments.length === 0) return null;
+  const frames = Math.max(1, dataSet.intString('x00280008') ?? 1);
+  const table = pixelDataElement.basicOffsetTable ?? [];
+  const bytes =
+    table.length > info.frame
+      ? dicomParser.readEncapsulatedImageFrame(dataSet, pixelDataElement, info.frame)
+      : frames === 1
+      ? dicomParser.readEncapsulatedPixelDataFromFragments(dataSet, pixelDataElement, 0, fragments.length)
+      : dicomParser.readEncapsulatedPixelDataFromFragments(dataSet, pixelDataElement, info.frame, 1);
 
-    const blob = new Blob([
-      fragmentBytes.buffer.slice(
-        fragmentBytes.byteOffset,
-        fragmentBytes.byteOffset + fragmentBytes.byteLength
-      ) as ArrayBuffer,
-    ]);
-    const bmp = await createImageBitmap(blob);
+  const n = rows * columns;
+  let raw: ArrayLike<number>;
+  const lossless = info.syntax === '1.2.840.10008.1.2.4.57' || info.syntax === '1.2.840.10008.1.2.4.70';
+  if (info.syntax === '1.2.840.10008.1.2.5') raw = decodeRle(bytes, n, info.bitsAllocated);
+  else if (lossless) {
+    const { Decoder } = await import('jpeg-lossless-decoder-js');
+    const out = new Decoder().decompress(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+    raw = info.bitsAllocated <= 8 ? new Uint8Array(out) : new Uint16Array(out);
+  } else if (info.syntax === '1.2.840.10008.1.2.4.50') {
+    const bmp = await createImageBitmap(new Blob([bytes.slice() as BlobPart], { type: 'image/jpeg' }));
     const canvas = document.createElement('canvas');
     canvas.width = columns;
     canvas.height = rows;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      bmp.close();
-      return null;
-    }
+    const ctx = canvas.getContext('2d')!;
     ctx.drawImage(bmp, 0, 0, columns, rows);
     bmp.close();
+    const d = ctx.getImageData(0, 0, columns, rows).data;
+    const lum = new Uint8Array(n);
+    for (let i = 0; i < n; i++) lum[i] = d[i * 4 + 1];
+    raw = lum;
+  } else throw new UnsupportedCompression();
+  if (raw.length < n) return null;
 
-    const imgData = ctx.getImageData(0, 0, columns, rows).data;
-    const numPixels = rows * columns;
-    const physicalPixels = new Float32Array(numPixels);
-    let minVal = Infinity;
-    let maxVal = -Infinity;
-
-    for (let i = 0; i < numPixels; i++) {
-      const lum = imgData[i * 4];
-      const val = lum * rescaleSlope + rescaleIntercept;
-      physicalPixels[i] = val;
-      if (val < minVal) minVal = val;
-      if (val > maxVal) maxVal = val;
-    }
-    return { physicalPixels, minVal, maxVal };
-  } catch {
-    return null;
+  const out = new Float32Array(n);
+  const mask = 2 ** info.bitsStored - 1;
+  const sign = 2 ** (info.bitsStored - 1);
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < n; i++) {
+    let v = raw[i] & mask;
+    if (info.signed && v & sign) v -= mask + 1;
+    v = v * rescaleSlope + rescaleIntercept;
+    out[i] = v;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
   }
+  return { physicalPixels: out, minVal, maxVal };
+}
+
+/** Compression non prise en charge (JPEG 2000, JPEG-LS…) : à signaler, pas à confondre avec un fichier abîmé. */
+export class UnsupportedCompression extends Error {
+  constructor() {
+    super('Compression DICOM non prise en charge (JPEG 2000 ou JPEG-LS). Réexportez l’examen sans compression.');
+  }
+}
+
+/** RLE DICOM : un segment par octet, du poids fort au poids faible. */
+function decodeRle(b: Uint8Array, n: number, bits: number): Uint8Array | Uint16Array {
+  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const segments = view.getUint32(0, true);
+  const out = bits <= 8 ? new Uint8Array(n) : new Uint16Array(n);
+  const planes = bits <= 8 ? 1 : 2;
+  for (let p = 0; p < planes; p++) {
+    let i = view.getUint32(4 + p * 4, true);
+    const end = p + 1 < segments ? view.getUint32(8 + p * 4, true) : b.length;
+    const shift = (planes - 1 - p) * 8;
+    let k = 0;
+    while (i < end && k < n) {
+      const c = view.getInt8(i++);
+      if (c >= 0) for (let q = 0; q <= c && k < n; q++) out[k++] |= b[i++] << shift;
+      else if (c !== -128) {
+        const v = b[i++] << shift;
+        for (let q = 0; q < 1 - c && k < n; q++) out[k++] |= v;
+      }
+    }
+  }
+  return out;
 }
 
 /**
  * Lit et décode un fichier DICOM binaire (.dcm) avec prise en compte des syntaxes implicites/explicites
  * et du masquage des bits de superposition (BitsStored < BitsAllocated).
  */
-export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | null> {
+export async function parseDicomFile(
+  file: File,
+  opts: { headerOnly?: boolean; frame?: number } = {}
+): Promise<ParsedDicomSlice | null> {
+  const frame = opts.frame ?? 0;
   try {
-    const arrayBuffer = await file.arrayBuffer();
-    const byteArray = new Uint8Array(arrayBuffer);
-    const dataSet = dicomParser.parseDicom(byteArray);
+    // En-tête seul : lire le début du fichier suffit presque toujours, et va bien plus vite.
+    let arrayBuffer = await (opts.headerOnly && file.size > HEADER_BYTES ? file.slice(0, HEADER_BYTES) : file).arrayBuffer();
+    const parse = () =>
+      dicomParser.parseDicom(new Uint8Array(arrayBuffer), opts.headerOnly ? { untilTag: 'x7fe00010' } : undefined);
+    let dataSet: dicomParser.DataSet;
+    try {
+      dataSet = parse();
+      if (!dataSet.elements.x7fe00010 && arrayBuffer.byteLength < file.size) throw new Error();
+    } catch (err) {
+      if (arrayBuffer.byteLength >= file.size) throw err;
+      arrayBuffer = await file.arrayBuffer();
+      dataSet = parse();
+    }
+    const tag = (t: string) => findDicomString(dataSet, t, 3, frame);
+    const frameCount = Math.max(1, dataSet.intString('x00280008') ?? 1);
 
     const pixelDataElement = dataSet.elements.x7fe00010;
     if (!pixelDataElement) {
@@ -297,13 +358,14 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
     const samplesPerPixel = dataSet.uint16('x00280002') || 1;
     const photometricInterpretation = (dataSet.string('x00280004') || 'MONOCHROME2').trim();
 
-    const rescaleSlope = dataSet.floatString('x00281053') ?? 1.0;
-    const rescaleIntercept = dataSet.floatString('x00281052') ?? 0.0;
+    const number = (t: string) => parseNumberList(tag(t))[0];
+    const rescaleSlope = number('x00281053') || 1.0;
+    const rescaleIntercept = number('x00281052') ?? 0.0;
 
     const seriesNumber = dataSet.intString('x00200011') ?? 1;
     const acquisitionNumber = dataSet.intString('x00200012') ?? 1;
     const echoNumber = dataSet.intString('x00180086') ?? 1;
-    const instanceNumber = dataSet.intString('x00200013') ?? 0;
+    const instanceNumber = frameCount > 1 ? frame + 1 : dataSet.intString('x00200013') ?? 0;
 
     const seriesInstanceUID = (dataSet.string('x0020000e') || `series_${seriesNumber}`).trim();
     const rawDesc =
@@ -316,7 +378,7 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
     const imageType = (dataSet.string('x00080008') || '').trim();
     const modality = normalizeModality(dataSet.string('x00080060'));
 
-    const patientSpacing = findDicomString(dataSet, 'x00280030');
+    const patientSpacing = tag('x00280030');
     const psRaw = parseNumberList(patientSpacing || findDicomString(dataSet, 'x00181164'));
     const pixelSpacing: [number, number] =
       psRaw.length >= 2 && psRaw[0] > 0 && psRaw[1] > 0
@@ -369,25 +431,27 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
     let minVal = Infinity;
     let maxVal = -Infinity;
 
-    if (pixelDataElement.encapsulatedPixelData) {
+    if (opts.headerOnly) {
+      physicalPixels = new Float32Array(0);
+      minVal = maxVal = 0;
+    } else if (pixelDataElement.encapsulatedPixelData) {
       const decoded = await decodeEncapsulatedFrame(
         dataSet,
         pixelDataElement,
         rows,
         columns,
         rescaleSlope,
-        rescaleIntercept
+        rescaleIntercept,
+        { frame, bitsAllocated, bitsStored, signed: pixelRepresentation === 1, syntax: (dataSet.string('x00020010') || '').trim() }
       );
       if (!decoded) return null;
       physicalPixels = decoded.physicalPixels;
       minVal = decoded.minVal;
       maxVal = decoded.maxVal;
     } else {
-      const dataOffset = pixelDataElement.dataOffset;
-      const frameByteLength = Math.min(
-        pixelDataElement.length,
-        numPixels * samplesPerPixel * (bitsAllocated <= 8 ? 1 : 2)
-      );
+      const oneFrame = numPixels * samplesPerPixel * (bitsAllocated <= 8 ? 1 : 2);
+      const dataOffset = pixelDataElement.dataOffset + frame * oneFrame;
+      const frameByteLength = Math.min(pixelDataElement.length - frame * oneFrame, oneFrame);
       const alignedBuffer = arrayBuffer.slice(dataOffset, dataOffset + frameByteLength);
 
       if (bitsAllocated <= 8 && samplesPerPixel === 1) {
@@ -452,7 +516,7 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
     if (!Number.isFinite(maxVal)) maxVal = 255;
 
     if (photometricInterpretation === 'MONOCHROME1') {
-      for (let i = 0; i < numPixels; i++) {
+      for (let i = 0; i < physicalPixels.length; i++) {
         physicalPixels[i] = maxVal + minVal - physicalPixels[i];
       }
     }
@@ -496,10 +560,69 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
       physicalPixels,
       minVal,
       maxVal,
+      file,
+      frame,
+      frameCount,
+      studyInstanceUID: (dataSet.string('x0020000d') || '').trim(),
+      studyDescription: (dataSet.string('x00081030') || '').trim(),
+      studyDate: (dataSet.string('x00080020') || '').trim(),
+      patientKey: (dataSet.string('x00100020') || '').trim(),
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof UnsupportedCompression) throw err;
     return null;
   }
+}
+
+/** Toutes les images d'un fichier : une seule en général, plusieurs pour un fichier multi-images. */
+export async function parseDicomFrames(file: File, headerOnly: boolean): Promise<ParsedDicomSlice[]> {
+  const first = await parseDicomFile(file, { headerOnly });
+  if (!first) return [];
+  const out = [first];
+  for (let frame = 1; frame < first.frameCount; frame++) {
+    const next = await parseDicomFile(file, { headerOnly, frame });
+    if (next) out.push(next);
+  }
+  return out;
+}
+
+const place = (s: ParsedDicomSlice) => (s.imagePositionPatient ?? [s.sliceLocation ?? 0]).map((v) => Math.round(v * 20)).join('_');
+
+/** Certains exports contiennent chaque image deux ou trois fois, sous un autre identifiant : une seule est gardée. */
+function withoutCopies(slices: ParsedDicomSlice[]): ParsedDicomSlice[] {
+  const seen = new Set<string>();
+  return slices.filter((s) => {
+    if (s.instanceNumber === 0) return true;
+    const key = [s.instanceNumber, s.acquisitionNumber, s.echoNumber, s.imageType, s.frame, s.studyDate, place(s)].join('|');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Sépare les contrastes d'une même série acquis aux mêmes positions (eau et graisse, phases, diffusion…). */
+function splitContrasts(slices: ParsedDicomSlice[]): { slices: ParsedDicomSlice[]; label: string }[] {
+  const whole = [{ slices, label: '' }];
+  if (slices.length < 4 || !slices[0].imagePositionPatient) return whole;
+  const distinct = (l: ParsedDicomSlice[]) => new Set(l.map(place)).size;
+  if (distinct(slices) * 1.5 > slices.length) return whole;
+  const names: [RegExp, string][] = [[/WATER|\\W(\\|$)/, 'eau'], [/FAT|\\F(\\|$)/, 'graisse'], [/OPP|OUT_?PH/, 'opposition'], [/IN_?PH|\\IP(\\|$)/, 'phase']];
+  for (const key of [(s: ParsedDicomSlice) => s.imageType.toUpperCase(), (s: ParsedDicomSlice) => String(s.acquisitionNumber)]) {
+    const groups = new Map<string, ParsedDicomSlice[]>();
+    for (const s of slices) groups.set(key(s), [...(groups.get(key(s)) ?? []), s]);
+    if (groups.size > 1 && [...groups.values()].every((g) => distinct(g) === g.length)) {
+      return [...groups].map(([k, g], i) => ({ slices: g, label: names.find(([r]) => r.test(k))?.[1] ?? String(i + 1) }));
+    }
+  }
+  // Rien ne les distingue dans l'en-tête : ordre d'acquisition à chaque position.
+  const rank = new Map<string, number>();
+  const groups: ParsedDicomSlice[][] = [];
+  for (const s of [...slices].sort((a, b) => a.instanceNumber - b.instanceNumber)) {
+    const k = rank.get(place(s)) ?? 0;
+    rank.set(place(s), k + 1);
+    (groups[k] ??= []).push(s);
+  }
+  return groups.map((g, i) => ({ slices: g, label: String(i + 1) }));
 }
 
 /**
@@ -844,19 +967,16 @@ export function sortSeriesSlices(
  */
 export async function parseDicomFiles(
   files: File[],
-  onProgress?: (parsedCount: number, totalCount: number) => void
+  onProgress?: (parsedCount: number, totalCount: number) => void,
+  headerOnly = false
 ): Promise<ParsedDicomSeries[]> {
   const slices: ParsedDicomSlice[] = [];
   const total = files.length;
 
-  for (let i = 0; i < total; i++) {
-    const parsed = await parseDicomFile(files[i]);
-    if (parsed) {
-      slices.push(parsed);
-    }
-    if (onProgress && (i % 5 === 0 || i === total - 1)) {
-      onProgress(i + 1, total);
-    }
+  const batch = headerOnly ? 24 : 1;
+  for (let i = 0; i < total; i += batch) {
+    for (const found of await Promise.all(files.slice(i, i + batch).map((f) => parseDicomFrames(f, headerOnly)))) slices.push(...found);
+    if (onProgress && (headerOnly || i % 5 === 0 || i === total - 1)) onProgress(Math.min(total, i + batch), total);
   }
 
   // Regroupement PACS intelligent :
@@ -872,34 +992,14 @@ export async function parseDicomFiles(
     seriesMap.set(key, list);
   }
 
-  // Vérifie si au sein d'un groupe il y a plusieurs phases exactement aux mêmes coordonnées 3D (X, Y, Z)
-  const finalGroups = new Map<string, ParsedDicomSlice[]>();
-  for (const [key, groupSlices] of seriesMap.entries()) {
-    if (groupSlices.length > 4) {
-      const acqSet = new Set(groupSlices.map((s) => s.acquisitionNumber));
-      const pos3dSet = new Set(
-        groupSlices.map((s) =>
-          s.imagePositionPatient
-            ? `${Math.round(s.imagePositionPatient[0])}_${Math.round(s.imagePositionPatient[1])}_${Math.round(s.imagePositionPatient[2])}`
-            : String(s.instanceNumber)
-        )
-      );
-      if (acqSet.size > 1 && pos3dSet.size * 1.5 < groupSlices.length) {
-        for (const s of groupSlices) {
-          const subKey = `${key}_acq${s.acquisitionNumber}`;
-          const subList = finalGroups.get(subKey) || [];
-          subList.push(s);
-          finalGroups.set(subKey, subList);
-        }
-        continue;
-      }
-    }
-    finalGroups.set(key, groupSlices);
+  const finalGroups = new Map<string, { slices: ParsedDicomSlice[]; label: string }>();
+  for (const [key, group] of seriesMap) {
+    for (const part of splitContrasts(withoutCopies(group))) finalGroups.set(key + part.label, part);
   }
 
   const resultSeries: ParsedDicomSeries[] = [];
 
-  for (const [seriesKey, rawGroupSlices] of finalGroups.entries()) {
+  for (const [seriesKey, { slices: rawGroupSlices, label: contrast }] of finalGroups) {
     if (rawGroupSlices.length === 0) continue;
 
     const groupSlices = sortSeriesSlices(rawGroupSlices, 'pacs_auto');
@@ -926,7 +1026,8 @@ export async function parseDicomFiles(
         defaultWindowCenter = 50;
         defaultWindowWidth = 350;
       } else {
-        const autoWin = computePercentileWindow(mid.physicalPixels);
+        const px = headerOnly ? (await parseDicomFile(mid.file, { frame: mid.frame }))?.physicalPixels : mid.physicalPixels;
+        const autoWin = computePercentileWindow(px ?? new Float32Array(0));
         defaultWindowCenter = autoWin.windowCenter;
         defaultWindowWidth = autoWin.windowWidth;
       }
@@ -944,6 +1045,8 @@ export async function parseDicomFiles(
     if (first.echoNumber > 1) {
       label += ` (Écho ${first.echoNumber})`;
     }
+
+    if (contrast) label += ` (${contrast})`;
 
     resultSeries.push({
       seriesKey,

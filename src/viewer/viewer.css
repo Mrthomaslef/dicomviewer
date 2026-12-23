@@ -203,3 +203,4 @@
 }
 
 .ws .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.ws .vp-broken { position: absolute; inset: 0; display: grid; place-items: center; color: #d8b46a; pointer-events: none; }

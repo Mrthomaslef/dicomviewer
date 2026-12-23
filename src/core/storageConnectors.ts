@@ -65,22 +65,19 @@ export async function getSavedDirectoryHandle(): Promise<FileSystemDirectoryHand
   }
 }
 
-/** Fichiers .tpack d'un dossier. `folder` : premier sous-dossier, repris tel quel dans la bibliothèque. */
-async function scanDirectory(
-  dir: FileSystemDirectoryHandle,
-  depth: number,
-  folder?: string
-): Promise<{ file: File; folder?: string }[]> {
-  const found: { file: File; folder?: string }[] = [];
+export interface FoundFile {
+  file: File;
+  /** Premier sous-dossier, repris tel quel dans la bibliothèque. */
+  folder?: string;
+}
+
+async function scanDirectory(dir: FileSystemDirectoryHandle, depth: number, folder?: string): Promise<FoundFile[]> {
+  const found: FoundFile[] = [];
   // @ts-expect-error values() est standard sur FileSystemDirectoryHandle
   for await (const entry of dir.values()) {
-    if (entry.kind === 'file') {
-      if (/\.tpack$/i.test(entry.name) && !entry.name.startsWith('._')) {
-        found.push({ file: await (entry as FileSystemFileHandle).getFile(), folder });
-      }
-    } else if (depth > 0 && !entry.name.startsWith('.')) {
-      found.push(...(await scanDirectory(entry as FileSystemDirectoryHandle, depth - 1, folder ?? entry.name)));
-    }
+    if (entry.name.startsWith('.')) continue;
+    if (entry.kind === 'file') found.push({ file: await (entry as FileSystemFileHandle).getFile(), folder });
+    else if (depth > 0) found.push(...(await scanDirectory(entry as FileSystemDirectoryHandle, depth - 1, folder ?? entry.name)));
   }
   return found;
 }
@@ -89,10 +86,8 @@ export function supportsFileSystemAccessApi(): boolean {
   return typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 }
 
-export async function connectAndScanLocalDirectory(
-  existingHandle?: FileSystemDirectoryHandle | null,
-  onProgress?: (current: number, total: number) => void
-): Promise<{ folderName: string; cases: StoredPedagogicalCase[] }> {
+/** Demande un dossier (ou reprend le précédent) et liste ses fichiers. */
+export async function readLocalDirectory(existingHandle?: FileSystemDirectoryHandle | null): Promise<FoundFile[]> {
   let dirHandle = existingHandle;
 
   if (!dirHandle) {
@@ -118,17 +113,7 @@ export async function connectAndScanLocalDirectory(
 
   await saveDirectoryHandle(dirHandle);
 
-  const files = await scanDirectory(dirHandle, 3);
-  const cases: StoredPedagogicalCase[] = [];
-  for (let i = 0; i < files.length; i++) {
-    onProgress?.(i + 1, files.length);
-    try {
-      cases.push(await importTPack(new Uint8Array(await files[i].file.arrayBuffer()), files[i].file.name, 'local', files[i].folder));
-    } catch {
-      // Fichier illisible : on continue avec les suivants.
-    }
-  }
-  return { folderName: dirHandle.name, cases };
+  return scanDirectory(dirHandle, 8);
 }
 
 export function extractGoogleDriveId(input: string): string {

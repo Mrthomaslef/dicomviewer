@@ -5,16 +5,17 @@ import {
   Cpu,
   ShieldCheck,
   BookOpen,
-  FolderUp,
+  FileUp,
+  FolderOpen,
 } from 'lucide-react';
 import {
   LoadedTPackArchive,
   disposeLoadedTPack,
   loadTPackFromBuffer,
-  loadTPackFromFile,
 } from './core/tpackLoader';
 import { listCasesFromIndexedDB, readCaseFile } from './core/caseLibraryDb';
-import { InstallButton, UpdateButton } from './components/DesktopApp';
+import { droppedFiles, readDicomExams, sortFiles } from './core/dicomExam';
+import { InstallButton, OpenButton, UpdateButton } from './components/DesktopApp';
 import { TPackViewer } from './components/TPackViewer';
 import { CompressionStudio } from './components/CompressionStudio';
 import { CaseLibraryView } from './components/CaseLibraryView';
@@ -24,8 +25,12 @@ declare global {
     /** Présent uniquement dans les applications Mac et Windows. */
     tpackDesktop?: {
       onOpenFile(cb: (file: { name: string; bytes: Uint8Array }) => void): void;
+      onOpenFiles?(cb: (files: { name: string; url: string }[]) => void): void;
       onUpdate?(cb: (info: { full: boolean }) => void): void;
       applyUpdate?(openExam?: { name: string; bytes: Uint8Array }): void;
+      /** Depuis la 2.2 : recherche à la demande et installation complète. */
+      checkUpdate?(): Promise<{ state: 'ready' | 'current' | 'offline'; full?: boolean; version: string }>;
+      onUpdateProgress?(cb: (ratio: number) => void): void;
     };
   }
 }
@@ -40,9 +45,11 @@ export const App: React.FC = () => {
   const [mode, setMode] = useState<AppMode>('viewer');
   const [loadedArchive, setLoadedArchive] = useState<LoadedTPackArchive | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [progress, setProgress] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [libraryRefreshKey, setLibraryRefreshKey] = useState<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dirInputRef = useRef<HTMLInputElement | null>(null);
   // Un fichier demandé explicitement passe avant le dernier cas de la bibliothèque.
   const openedFromDesktop = useRef(false);
 
@@ -56,6 +63,39 @@ export const App: React.FC = () => {
     });
     setMode('viewer');
   }, []);
+
+  /** Ouvre un .tpack, ou des fichiers DICOM lus directement. */
+  const openFiles = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      setErrorMsg(null);
+      setIsLoading(true);
+      setProgress(null);
+      try {
+        const { tpacks, dicoms } = await sortFiles(files);
+        if (tpacks.length) handleLoadNewArchive(await loadTPackFromBuffer(await tpacks[0].arrayBuffer(), true));
+        else {
+          const [exam] = await readDicomExams(dicoms, true, setProgress);
+          if (!exam) throw new Error('Aucune image dans ces fichiers');
+          handleLoadNewArchive(exam);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Fichier illisible');
+      } finally {
+        setIsLoading(false);
+        setProgress(null);
+      }
+    },
+    [handleLoadNewArchive]
+  );
+  const dropZone = {
+    onDragOver: (e: React.DragEvent) => e.preventDefault(),
+    onDrop: (e: React.DragEvent) => {
+      if (!e.dataTransfer.files.length) return;
+      e.preventDefault();
+      void droppedFiles(e.dataTransfer).then(openFiles);
+    },
+  };
 
   // Initialisation : charge ?caseUrl=... si fourni, ou le dernier cas stocké en local (hors mode embed)
   useEffect(() => {
@@ -163,20 +203,23 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('message', handleMessage);
   }, [handleLoadNewArchive]);
 
-  // Application de bureau : fichier ouvert par double-clic ou « Ouvrir avec »
+  // Application de bureau : fichiers ouverts par double-clic, « Ouvrir avec » ou le menu
   useEffect(() => {
-    window.tpackDesktop?.onOpenFile(async ({ bytes }) => {
+    const d = window.tpackDesktop;
+    d?.onOpenFile(({ name, bytes }) => {
+      openedFromDesktop.current = true;
+      void openFiles([new File([bytes as BlobPart], /\.\w+$/.test(name) ? name : `${name}.tpack`)]);
+    });
+    d?.onOpenFiles?.(async (list) => {
       openedFromDesktop.current = true;
       setIsLoading(true);
-      try {
-        handleLoadNewArchive(await loadTPackFromBuffer(bytes, true));
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Fichier illisible');
-      } finally {
-        setIsLoading(false);
+      const files: File[] = [];
+      for (let i = 0; i < list.length; i += 8) {
+        files.push(...(await Promise.all(list.slice(i, i + 8).map(async (f) => new File([await (await fetch(f.url)).blob()], f.name)))));
       }
+      void openFiles(files);
     });
-  }, [handleLoadNewArchive]);
+  }, [openFiles]);
 
   // Empêche le navigateur sur ordinateur de zoomer sur la page entière lors d'un pincement au trackpad
   useEffect(() => {
@@ -216,11 +259,11 @@ export const App: React.FC = () => {
           paddingRight: 'env(safe-area-inset-right, 0px)',
         }}
         className="h-[100dvh] w-screen bg-[#090D16] text-slate-100 overflow-hidden select-none box-border"
+        {...dropZone}
       >
         {loadedArchive ? (
           <TPackViewer
             archive={loadedArchive}
-            onLoadNewArchive={handleLoadNewArchive}
             embedded={window.parent !== window}
           />
         ) : (
@@ -242,28 +285,17 @@ export const App: React.FC = () => {
         paddingRight: 'env(safe-area-inset-right, 0px)',
       }}
       className="h-[100dvh] w-screen flex flex-col bg-[#090D16] text-slate-100 overflow-hidden select-none box-border"
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={async (e) => {
-        e.preventDefault();
-        const file = e.dataTransfer.files?.[0];
-        if (file && file.name.toLowerCase().endsWith('.tpack')) {
-          const loaded = await loadTPackFromFile(file);
-          handleLoadNewArchive(loaded);
-        }
-      }}
+      {...dropZone}
     >
+      <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => { void openFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
       <input
-        ref={fileInputRef}
+        ref={dirInputRef}
         type="file"
-        accept=".tpack,.zip"
+        multiple
+        // @ts-expect-error webkitdirectory : choix d'un dossier entier
+        webkitdirectory="true"
         className="hidden"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
-          if (file) {
-            const loaded = await loadTPackFromFile(file);
-            handleLoadNewArchive(loaded);
-          }
-        }}
+        onChange={(e) => { void openFiles([...(e.target.files ?? [])]); e.target.value = ''; }}
       />
 
       {/* BARRE DE NAVIGATION PRINCIPALE */}
@@ -326,19 +358,22 @@ export const App: React.FC = () => {
         <div className="flex items-center gap-2">
         <UpdateButton archive={loadedArchive} />
         <InstallButton />
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 hover:text-cyan-300 flex items-center gap-1.5 transition cursor-pointer"
-        >
-          <FolderUp className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="hidden sm:inline">Ouvrir .tpack</span>
-        </button>
+        <OpenButton onFiles={() => fileInputRef.current?.click()} onFolder={() => dirInputRef.current?.click()} />
         </div>
       </header>
 
       {/* CORPS DE L'APPLICATION */}
       <main className="flex-1 w-full relative overflow-hidden">
+        {isLoading && (
+          <div className="absolute inset-0 z-50 grid place-items-center bg-black/60" role="status">
+            <div className="w-56 text-center text-sm text-slate-200">
+              {progress === null ? 'Ouverture…' : `Lecture ${Math.round(progress * 100)} %`}
+              <div className="h-1 mt-3 rounded bg-slate-700 overflow-hidden">
+                <div className="h-full bg-cyan-400" style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} />
+              </div>
+            </div>
+          </div>
+        )}
         {errorMsg && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-red-950/90 border border-red-500/50 text-xs text-red-200 shadow-xl">
             {errorMsg}
@@ -349,21 +384,20 @@ export const App: React.FC = () => {
           loadedArchive ? (
             <TPackViewer
               archive={loadedArchive}
-              onLoadNewArchive={handleLoadNewArchive}
             />
           ) : (
-            <div className="h-full w-full flex flex-col items-center justify-center gap-3 bg-[#090D16] p-6 text-center">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-2 shadow-lg transition cursor-pointer"
-              >
-                <FolderUp className="w-4 h-4" />
-                Ouvrir un fichier .tpack
-              </button>
-              <p className="text-xs text-slate-400">
-                Ou glissez-déposez un fichier <code className="text-cyan-300">.tpack</code> sur l’écran.
-              </p>
+            <div className="h-full w-full flex flex-col items-center justify-center gap-4 bg-[#090D16] p-6 text-center">
+              <div className="flex flex-wrap justify-center gap-2">
+                <button type="button" onClick={() => fileInputRef.current?.click()} className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm flex items-center gap-2 transition cursor-pointer">
+                  <FileUp className="w-4 h-4" />
+                  Ouvrir un examen
+                </button>
+                <button type="button" onClick={() => dirInputRef.current?.click()} className="hidden sm:flex px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-sm items-center gap-2 transition cursor-pointer">
+                  <FolderOpen className="w-4 h-4" />
+                  Ouvrir un dossier
+                </button>
+              </div>
+              <p className="text-sm text-slate-400">DICOM ou .tpack, à glisser aussi sur l’écran</p>
             </div>
           )
         ) : mode === 'library' ? (

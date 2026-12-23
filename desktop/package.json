@@ -1,7 +1,7 @@
 {
   "name": "tpack-pacs",
   "productName": "TPack PACS",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "Lecteur d'imagerie .tpack",
   "author": "Thomas Lefevre",
@@ -42,6 +42,15 @@
         "ext": "tpack",
         "name": "Examen TPack",
         "role": "Viewer"
+      },
+      {
+        "ext": [
+          "dcm",
+          "dicom"
+        ],
+        "name": "Image DICOM",
+        "role": "Viewer",
+        "rank": "Alternate"
       }
     ],
     "mac": {

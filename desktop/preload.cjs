@@ -6,6 +6,14 @@ contextBridge.exposeInMainWorld('tpackDesktop', {
     ipcRenderer.on('open-file', (_event, file) => callback(file));
     ipcRenderer.send('ready');
   },
+  /** Plusieurs fichiers ou un dossier : la page les lit elle-même, à son rythme. */
+  onOpenFiles(callback) {
+    ipcRenderer.on('open-files', (_event, files) => callback(files));
+  },
+  checkUpdate: () => ipcRenderer.invoke('update-check'),
+  onUpdateProgress(callback) {
+    ipcRenderer.on('update-progress', (_event, ratio) => callback(ratio));
+  },
   /** Mise à jour disponible : { full } vaut true s'il faut retélécharger l'application. */
   onUpdate(callback) {
     ipcRenderer.on('update', (_event, info) => callback(info));
