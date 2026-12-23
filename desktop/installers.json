@@ -1,8 +1,8 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.1",
   "files": {
-    "TPack-PACS-Mac.dmg": "ca105dc64178c80954feb18578ea44b40714de33478e8ab81807f96abcc48adb",
-    "TPack-PACS-Windows-portable.exe": "b939bf3ce421f1e239fe0fc77479e2b2ddb14ba9d61313f3ae0d8726c1aca102",
-    "TPack-PACS-Windows.exe": "42cf8229b0a2c9c13c6ec264d311be838295bd23c6a74a5a9a70f9ba17dd8494"
+    "TPack-PACS-Mac.dmg": "325ed1a4662da0bb65b2cfb9252421960d43c492cb9ee4b56e11610e665cb0a2",
+    "TPack-PACS-Windows-portable.exe": "6df3db06623cdfedb99df82e0fb563bc2569c2756692240a0b90284483812df7",
+    "TPack-PACS-Windows.exe": "e469453d5847aac82a90f1e1928265db2643fe0c0a511f361ced14fa9677cc30"
   }
 }
