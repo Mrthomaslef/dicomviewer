@@ -1,1356 +1,1048 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Eye,
-  EyeOff,
-  SunMedium,
-  Crosshair,
-  PanelRightClose,
-  GraduationCap,
+  Activity, ArrowUpRight, ChevronDown, Circle, Columns2, Contrast, Crosshair, Eye, FlipHorizontal2, FlipVertical2,
+  Focus, GraduationCap, Grid2x2, Keyboard, Layers, Link2, Maximize, Maximize2, MoreHorizontal, MousePointer2, Move,
+  Pause, PanelLeft, Play, Rotate3d, RotateCcw, RotateCw, Ruler, Save, Scaling, Search, Spline, Square, Trash2, Type,
+  Undo2, Axis3d, X,
 } from 'lucide-react';
 import { LoadedTPackArchive, loadTPackFromFile } from '../core/tpackLoader';
-import { AnnotationItem } from '../types/manifest';
+import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
+import { Graphic, MprState, PackModel, Tool, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
+import { Volume, buildVolume } from '../viewer/volume';
+import { Controller, Viewport, space } from '../viewer/Viewport';
+import { ActionId, Bindings, comboOf, defaultBindings, loadBindings, prettyCombo, saveBindings } from '../viewer/shortcuts';
+import { presetsOf, savePreset, domainOf } from '../viewer/window';
+import { AnnotatedSlice, AskBox, Floating, HelpPanel, TeachingPanel, Thumb } from '../viewer/panels';
+import '../viewer/viewer.css';
 
 interface TPackViewerProps {
   archive: LoadedTPackArchive;
   onLoadNewArchive: (newArchive: LoadedTPackArchive) => void;
+  /** Intégré dans un site qui affiche déjà le volet clinique : on ne le duplique pas. */
+  embedded?: boolean;
 }
 
-interface MeasurementLine {
-  id: string;
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-}
+type LayoutId = '11' | '12' | '13' | '22' | '23';
+const LAYOUTS: Record<LayoutId, [number, number]> = { '11': [1, 1], '12': [1, 2], '13': [1, 3], '22': [2, 2], '23': [2, 3] };
+const MPR_COLORS: Record<Plane, string> = { ax: '#5BC0FF', cor: '#8CE99A', sag: '#FFB454' };
+const SLAB_MM = [1, 2, 3, 5, 8, 10, 15, 20, 30, 40, 60, 80, 120];
 
-export const TPackViewer: React.FC<TPackViewerProps> = ({
-  archive,
-  onLoadNewArchive,
-}) => {
-  const seriesList = archive.manifest.series;
-  const [activeSeriesId, setActiveSeriesId] = useState<string>(
-    seriesList[0]?.id || ''
-  );
+let nextId = 1;
+const ids = new WeakMap<LoadedTPackArchive, number>();
+const idOf = (a: LoadedTPackArchive) => {
+  if (!ids.has(a)) ids.set(a, nextId++);
+  return ids.get(a)!;
+};
 
-  const activeSeriesData =
-    archive.seriesMap[activeSeriesId] ||
-    archive.seriesMap[seriesList[0]?.id || ''];
-  const seriesManifest = activeSeriesData?.manifest;
+/** Un lecteur neuf par fichier : aucun réglage ni mesure ne passe d'un cas à l'autre. */
+export const TPackViewer: React.FC<TPackViewerProps> = (p) => <Workstation key={idOf(p.archive)} {...p} />;
 
-  const [activeWindowKey, setActiveWindowKey] = useState<string>(
-    seriesManifest?.availableWindows[0]?.key || 'default'
-  );
-  const [sliceIndex, setSliceIndex] = useState<number>(0);
+const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, embedded }) => {
+  const model = useMemo(() => new PackModel(archive), [archive]);
+  const { series } = model;
+  const root = useRef<HTMLDivElement>(null);
 
-  const [zoom, setZoom] = useState<number>(1);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [contrast, setContrast] = useState<number>(1.0);
-  const [brightness, setBrightness] = useState<number>(1.0);
+  const [layout, setLayoutState] = useState<LayoutId>('11');
+  const [views, setViewsState] = useState<View[]>(() => [newView(series[0])]);
+  const [active, setActive] = useState(0);
+  const [maxed, setMaxed] = useState<number | null>(null);
+  const [tool, setTool] = useState<Tool>('pointer');
+  const [linked, setLinked] = useState(false);
+  const [refLines, setRefLines] = useState(true);
+  const [overlay, setOverlay] = useState(true);
+  const [showGraphics, setShowGraphics] = useState(true);
+  const [showAnnotations, setShowAnnotations] = useState(false);
+  const [strip, setStrip] = useState(true);
+  const [teaching, setTeaching] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const [help, setHelp] = useState(false);
+  const [cine, setCine] = useState<number | null>(null);
+  const [fps, setFps] = useState(12);
+  const [menu, setMenu] = useState<{ i: number; x: number; y: number } | null>(null);
+  const [pop, setPop] = useState<{ kind: 'presets' | 'layout' | 'measure'; x: number; y: number } | null>(null);
+  const [ask, setAsk] = useState<Parameters<Controller['ask']>[0] | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [graphics, setGraphics] = useState<Graphic[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [bindings, setBindings] = useState<Bindings>(loadBindings);
+  const [progress, setProgress] = useState<Record<string, number>>({});
+  const [, bump] = useState(0);
+  const volumes = useRef(new Map<string, Volume | Promise<Volume>>());
 
-  const [rulerActive, setRulerActive] = useState<boolean>(false);
-  const [windowToolActive, setWindowToolActive] = useState<boolean>(false);
-  const [showAnnotations, setShowAnnotations] = useState<boolean>(false);
-  const [isPedagogicalPanelOpen, setIsPedagogicalPanelOpen] = useState<boolean>(false);
-  const [showDiagnosis, setShowDiagnosis] = useState<boolean>(false);
+  // État lisible immédiatement par les gestes et le clavier, sans attendre le rendu.
+  const st = useRef({ views, layout, active, linked, graphics, tool, selected, fps });
+  Object.assign(st.current, { layout, active, linked, tool, selected, fps });
+  const setViews = useCallback((next: View[]) => {
+    st.current.views = next;
+    setViewsState(next);
+  }, []);
+  const history = useRef<{ undo: Graphic[][]; redo: Graphic[][] }>({ undo: [], redo: [] });
+  const beforeMpr = useRef<{ views: View[]; layout: LayoutId; active: number } | null>(null);
+  const anchors = useRef<number[]>([]);
 
-  // Recense toutes les coupes annotées du cas pour accès rapide en 1 clic
-  const annotatedSlicesList = useMemo(() => {
-    const list: Array<{ seriesId: string; seriesDesc: string; sliceIndex: number; label: string }> = [];
-    for (const s of archive.manifest.series) {
-      for (const sl of s.slices) {
-        if (sl.annotations && sl.annotations.length > 0) {
-          for (const ann of sl.annotations) {
-            list.push({
-              seriesId: s.id,
-              seriesDesc: s.description,
-              sliceIndex: sl.index,
-              label: ann.label || 'Annotation clé',
-            });
-          }
-        }
-      }
-    }
-    return list;
-  }, [archive]);
+  const toastTimer = useRef(0);
+  const say = useCallback((text: string) => {
+    setToast(text);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
 
-  const effectiveKeySliceIndex = useMemo(() => {
-    if (typeof archive.manifest.keySliceIndex === 'number') {
-      return archive.manifest.keySliceIndex;
-    }
-    if (annotatedSlicesList.length > 0) {
-      return annotatedSlicesList[0].sliceIndex;
-    }
-    const firstCount = archive.manifest.series[0]?.sliceCount || 1;
-    return Math.floor(firstCount / 2);
-  }, [archive, annotatedSlicesList]);
-
-  const effectiveKeySeriesId = useMemo(() => {
-    if (annotatedSlicesList.length > 0) {
-      return annotatedSlicesList[0].seriesId;
-    }
-    return archive.manifest.series[0]?.id || '';
-  }, [archive, annotatedSlicesList]);
-
-  const [measurementsBySlice, setMeasurementsBySlice] = useState<
-    Record<string, MeasurementLine[]>
-  >({});
-  const [activeDragHandle, setActiveDragHandle] = useState<{
-    measureId: string;
-    endpoint: 'p1' | 'p2';
-  } | null>(null);
-  const [creatingMeasureId, setCreatingMeasureId] = useState<string | null>(null);
-
-  const pressedKeysRef = useRef<Set<string>>(new Set());
-  const [activeKeyMode, setActiveKeyMode] = useState<'none' | 'w' | 'space' | 'z'>('none');
-
-  const wheelDeltaAccumulatorRef = useRef<number>(0);
-  const touchScrollAccumulatorRef = useRef<number>(0);
-  const lastVibratedSliceRef = useRef<number>(-10);
-
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const scrubTrackRef = useRef<HTMLDivElement | null>(null);
-  const tpackInputRef = useRef<HTMLInputElement | null>(null);
-
-  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const lastPinchDistRef = useRef<number | null>(null);
-  const lastPinchMidRef = useRef<{ x: number; y: number } | null>(null);
-  const lastDragPosRef = useRef<{ x: number; y: number } | null>(null);
-  const isScrubbingRef = useRef<boolean>(false);
-  const hasWindowDraggedRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    const firstSeries = archive.manifest.series[0];
-    if (firstSeries) {
-      setActiveSeriesId(firstSeries.id);
-      setActiveWindowKey(firstSeries.availableWindows[0]?.key || 'default');
-      setSliceIndex(0);
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
-      setContrast(1);
-      setBrightness(1);
-      setMeasurementsBySlice({});
-      setShowDiagnosis(false);
-      setShowAnnotations(false);
-      setIsPedagogicalPanelOpen(false);
-    }
-  }, [archive]);
-
-  const handleJumpToKeySlice = useCallback(
-    (revealAnnotations: boolean = true) => {
-      const targetSeriesId = effectiveKeySeriesId || activeSeriesId;
-      if (targetSeriesId && archive.seriesMap[targetSeriesId]) {
-        setActiveSeriesId(targetSeriesId);
-        const targetManifest = archive.seriesMap[targetSeriesId].manifest;
-        if (
-          archive.manifest.keyWindowKey &&
-          targetManifest.availableWindows.some((w) => w.key === archive.manifest.keyWindowKey)
-        ) {
-          setActiveWindowKey(archive.manifest.keyWindowKey);
-        }
-        const safeSlice = Math.max(
-          0,
-          Math.min(targetManifest.sliceCount - 1, effectiveKeySliceIndex)
-        );
-        setSliceIndex(safeSlice);
-      }
-      if (revealAnnotations) {
-        setShowAnnotations(true);
-      }
-    },
-    [archive, effectiveKeySeriesId, effectiveKeySliceIndex, activeSeriesId]
-  );
-
-  // Pont API postMessage bidirectionnel
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      const data = event.data;
-      if (!data || typeof data !== 'object') return;
-
-      if (data.type === 'TPACK_GOTO') {
-        if (typeof data.seriesId === 'string' && archive.seriesMap[data.seriesId]) {
-          setActiveSeriesId(data.seriesId);
-        }
-        if (typeof data.windowKey === 'string') {
-          setActiveWindowKey(data.windowKey);
-        }
-        if (typeof data.sliceIndex === 'number') {
-          setSliceIndex(
-            Math.max(0, Math.min((seriesManifest?.sliceCount || 1) - 1, data.sliceIndex))
-          );
-        }
-        if (typeof data.showAnnotations === 'boolean') {
-          setShowAnnotations(data.showAnnotations);
-        }
-      } else if (data.type === 'TPACK_RESET_VIEW') {
-        setZoom(1);
-        setPan({ x: 0, y: 0 });
-        setContrast(1);
-        setBrightness(1);
-      }
-    };
-
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [archive, seriesManifest]);
-
-  useEffect(() => {
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage(
-        {
-          type: 'TPACK_VIEWER_STATE',
-          caseId: archive.manifest.caseId,
-          seriesId: activeSeriesId,
-          windowKey: activeWindowKey,
-          sliceIndex,
-          sliceCount: seriesManifest?.sliceCount || 0,
-        },
-        '*'
-      );
-    }
-  }, [archive.manifest.caseId, activeSeriesId, activeWindowKey, sliceIndex, seriesManifest]);
-
-  const handleSelectSeries = useCallback(
-    (newSeriesId: string) => {
-      const target = archive.seriesMap[newSeriesId]?.manifest;
-      if (!target) return;
-      setActiveSeriesId(newSeriesId);
-      setActiveWindowKey(target.availableWindows[0]?.key || 'default');
-      setSliceIndex(0);
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
-    },
+  /* ---------- Volumes ---------- */
+  const volKey = useCallback(
+    (v: { seriesId: string; windowKey: string }) =>
+      archive.frames.hasHd(v.seriesId) ? v.seriesId : `${v.seriesId}|${v.windowKey}`,
     [archive]
   );
+  const volumeOf = useCallback(
+    (v: View): Volume | null => {
+      const x = v.mpr ? volumes.current.get(volKey(v)) : undefined;
+      return x && !(x instanceof Promise) ? x : null;
+    },
+    [volKey]
+  );
+  const ensureVolume = useCallback(
+    async (seriesId: string, windowKey: string): Promise<Volume | null> => {
+      const key = volKey({ seriesId, windowKey });
+      const known = volumes.current.get(key);
+      if (known) return known;
+      const geo = model.geometry(seriesId);
+      if (!geo?.step) return null;
+      const job = buildVolume(archive, seriesId, windowKey, geo, (r) => setProgress((p) => ({ ...p, [key]: r })));
+      volumes.current.set(key, job);
+      setProgress((p) => ({ ...p, [key]: 0 }));
+      try {
+        const vol = await job;
+        volumes.current.set(key, vol);
+        // Garde au plus trois volumes, sans jeter ceux qui sont affichés.
+        const used = new Set(st.current.views.filter((v) => v.mpr).map(volKey));
+        for (const k of volumes.current.keys()) {
+          if (volumes.current.size <= 3) break;
+          if (k !== key && !used.has(k)) volumes.current.delete(k);
+        }
+        return vol;
+      } catch {
+        volumes.current.delete(key);
+        say('Reconstruction impossible');
+        return null;
+      } finally {
+        setProgress(({ [key]: _done, ...rest }) => rest);
+        bump((n) => n + 1);
+      }
+    },
+    [archive, model, say, volKey]
+  );
 
-  const resetView = useCallback(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setContrast(1.0);
-    setBrightness(1.0);
+  /* ---------- Synchronisation ---------- */
+  /** Comment la fenêtre j suit la fenêtre i. */
+  const linkKind = useCallback(
+    (a: View, b: View): '3D' | 'mm' | 'n°' | null => {
+      if (a.mpr || b.mpr) return null;
+      const ga = model.geometry(a.seriesId);
+      const gb = model.geometry(b.seriesId);
+      if (ga?.oriented && gb?.oriented && ga.space === gb.space) {
+        return Math.abs(dot(unit(cross(ga.u, ga.v)), unit(cross(gb.u, gb.v)))) > 0.9 ? '3D' : null;
+      }
+      const pa = model.plane(a.seriesId);
+      const pb = model.plane(b.seriesId);
+      if (pa && pb && pa !== pb) return null;
+      return model.hasRealZ(a.seriesId) && model.hasRealZ(b.seriesId) ? 'mm' : 'n°';
+    },
+    [model]
+  );
+  const nearest = (z: number[], target: number) => {
+    let best = 0;
+    for (let i = 1; i < z.length; i++) if (Math.abs(z[i] - target) < Math.abs(z[best] - target)) best = i;
+    return best;
+  };
+  const zOf = useCallback((id: string) => model.manifest(id).slices.map((x) => x.zPosition), [model]);
+  const follow = useCallback(
+    (a: View, ai: number, slice: number, b: View, bi: number): number => {
+      const kind = linkKind(a, b);
+      const count = model.manifest(b.seriesId).sliceCount;
+      if (!kind) return b.slice;
+      if (kind === '3D') {
+        const ga = model.geometry(a.seriesId)!;
+        const gb = model.geometry(b.seriesId)!;
+        const n = unit(cross(gb.u, gb.v));
+        const sa = model.manifest(a.seriesId);
+        const mid = add(add(ga.positions[slice], ga.u, (sa.width * ga.sx) / 2), ga.v, (sa.height * ga.sy) / 2);
+        const sb = model.manifest(b.seriesId);
+        const half = dot(add(mul(gb.u, (sb.width * gb.sx) / 2), gb.v, (sb.height * gb.sy) / 2), n);
+        return nearest(gb.positions.map((p) => dot(p, n) + half), dot(mid, n));
+      }
+      const a0 = anchors.current[ai] ?? a.slice;
+      const b0 = anchors.current[bi] ?? b.slice;
+      if (kind === 'mm') {
+        const za = zOf(a.seriesId);
+        const zb = zOf(b.seriesId);
+        return nearest(zb, zb[b0] + za[slice] - za[a0]);
+      }
+      return Math.max(0, Math.min(count - 1, b0 + slice - a0));
+    },
+    [linkKind, model, zOf]
+  );
+  const anchor = useCallback(() => {
+    anchors.current = st.current.views.map((v) => v.slice);
   }, []);
+  /** Point de départ commun quand deux séries voisines couvrent les mêmes positions. */
+  const alignTo = useCallback(
+    (a: View, b: View): number => {
+      const kind = linkKind(a, b);
+      if (kind === '3D') return follow(a, -1, a.slice, b, -1);
+      if (kind === 'mm' && model.manifest(a.seriesId).modality === model.manifest(b.seriesId).modality) {
+        const zb = zOf(b.seriesId);
+        const z = zOf(a.seriesId)[a.slice];
+        if (z >= Math.min(...zb) - 3 && z <= Math.max(...zb) + 3) return nearest(zb, z);
+      }
+      return b.slice;
+    },
+    [follow, linkKind, model, zOf]
+  );
 
-  const changeSlice = useCallback(
-    (nextIndex: number, triggerHaptics: boolean = false) => {
-      if (!seriesManifest) return;
-      const clamped = Math.max(0, Math.min(seriesManifest.sliceCount - 1, nextIndex));
-      setSliceIndex((prev) => {
-        if (prev !== clamped && triggerHaptics) {
-          if (
-            clamped % 5 === 0 &&
-            Math.abs(clamped - lastVibratedSliceRef.current) >= 5
-          ) {
-            lastVibratedSliceRef.current = clamped;
-            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-              navigator.vibrate(5);
-            }
+  /* ---------- Contrôleur commun aux fenêtres ---------- */
+  const ctl = useMemo<Controller>(() => {
+    const cur = () => st.current.views;
+    const inGroup = (v: View) => Boolean(v.mpr && v.mpr.role !== 'free');
+    const put = (i: number, f: (v: View) => View) => setViews(cur().map((v, j) => (j === i ? f(v) : v)));
+    const goTo = (i: number, slice: number, solo = false) => {
+      const vs = cur();
+      const a = vs[i];
+      if (!a || a.mpr) return;
+      const target = Math.max(0, Math.min(model.manifest(a.seriesId).sliceCount - 1, slice));
+      if (target === a.slice) return;
+      const sync = st.current.linked && !solo;
+      setViews(vs.map((v, j) => (j === i ? { ...v, slice: target } : sync ? { ...v, slice: follow(a, i, target, v, j) } : v)));
+      if (st.current.linked && solo) anchor();
+    };
+    const moveCenter = (i: number, d: Vec3) => {
+      const v = cur()[i];
+      const vol = v && volumeOf(v);
+      if (!v?.mpr || !vol) return;
+      let c = add(v.mpr.center, d);
+      // Le point reste dans le volume.
+      const vox = [0, 1, 2].map((k) => dot(vol.inv[k], sub(c, vol.center)));
+      const half = [vol.nx / 2, vol.ny / 2, vol.nz / 2];
+      if (vox.some((x, k) => Math.abs(x) > half[k])) {
+        const k = Math.min(...vox.map((x, q) => (Math.abs(x) > half[q] ? half[q] / Math.abs(x) : 1)));
+        c = add(vol.center, sub(c, vol.center), k);
+      }
+      setViews(cur().map((x, j) => (x.mpr && (j === i || (inGroup(v) && inGroup(x))) ? { ...x, mpr: { ...x.mpr, center: c } } : x)));
+    };
+    const turn = (which: (v: View, j: number) => boolean, axis: Vec3, angle: number) =>
+      setViews(
+        cur().map((x, j) =>
+          x.mpr && which(x, j)
+            ? { ...x, mpr: { ...x.mpr, u: unit(rotate(x.mpr.u, axis, angle)), v: unit(rotate(x.mpr.v, axis, angle)) } }
+            : x
+        )
+      );
+    return {
+      activate: (i) => {
+        if (st.current.active !== i) {
+          st.current.active = i;
+          setActive(i);
+        }
+      },
+      patch: (i, p) => {
+        const a = cur()[i];
+        const all = 'wl' in p && inGroup(a);
+        setViews(cur().map((v, j) => (j === i || (all && inGroup(v)) ? { ...v, ...p } : v)));
+      },
+      goTo,
+      scroll: (i, delta, solo) => {
+        const v = cur()[i];
+        if (!v) return;
+        const vol = volumeOf(v);
+        if (v.mpr && vol) {
+          const n = unit(cross(v.mpr.u, v.mpr.v));
+          moveCenter(i, mul(n, delta * Math.max(vol.fine, Math.min(1, vol.gap))));
+        } else goTo(i, v.slice + delta, solo);
+      },
+      panBy: (i, dx, dy) => {
+        const a = cur()[i];
+        setViews(
+          cur().map((v, j) =>
+            j === i || (st.current.linked && linkKind(a, v)) ? { ...v, panX: v.panX + dx, panY: v.panY + dy } : v
+          )
+        );
+      },
+      zoomBy: (i, ratio, cx, cy) => {
+        const a = cur()[i];
+        const f = (v: View): View => {
+          const zoom = Math.max(0.2, Math.min(30, v.zoom * ratio));
+          const r = zoom / v.zoom;
+          return { ...v, zoom, panX: cx - (cx - v.panX) * r, panY: cy - (cy - v.panY) * r };
+        };
+        setViews(cur().map((v, j) => (j === i || (inGroup(a) && inGroup(v)) || (st.current.linked && linkKind(a, v)) ? f(v) : v)));
+      },
+      rotatePlane: (i, axis, angle) => {
+        const a = cur()[i];
+        turn((v, j) => j === i || (inGroup(a) && inGroup(v)), axis, angle);
+      },
+      rotateOthers: (i, angle) => {
+        const m = cur()[i].mpr;
+        if (m) turn((v, j) => j !== i && inGroup(v), unit(cross(m.u, m.v)), angle);
+      },
+      moveCenter,
+      commitGraphics: (next, push) => {
+        if (push) {
+          history.current.undo.push(st.current.graphics);
+          if (history.current.undo.length > 100) history.current.undo.shift();
+          history.current.redo = [];
+        }
+        st.current.graphics = next;
+        setGraphics(next);
+      },
+      select: (id) => {
+        st.current.selected = id;
+        setSelected(id);
+      },
+      openMenu: (i, x, y) => {
+        setPop(null);
+        setMenu({ i, x, y });
+      },
+      maximize: (i) => setMaxed((m) => (m === null && st.current.views.length > 1 ? i : null)),
+      slab: (i, dir) =>
+        put(i, (v) => {
+          if (v.mpr) {
+            const k = SLAB_MM.findIndex((x) => x >= v.slabMm);
+            return { ...v, slabMm: SLAB_MM[Math.max(0, Math.min(SLAB_MM.length - 1, (k < 0 ? SLAB_MM.length - 1 : k) + dir))] };
           }
+          return { ...v, slabN: Math.max(2, Math.min(model.manifest(v.seriesId).sliceCount, v.slabN + dir)) };
+        }),
+      ask: setAsk,
+    };
+  }, [anchor, follow, linkKind, model, setViews, volumeOf]);
+
+  /* ---------- Séries et dispositions ---------- */
+  const showSeries = useCallback(
+    (i: number, id: string) => {
+      const vs = st.current.views;
+      if (vs[i]?.seriesId === id && !vs[i].mpr) return;
+      if (vs[i]?.mpr && vs[i].mpr!.role !== 'free') {
+        // Quitter le groupe 3 plans avant de changer de série.
+        const back = beforeMpr.current;
+        beforeMpr.current = null;
+        if (back) {
+          setLayoutState(back.layout);
+          st.current.active = back.active;
+          setActive(back.active);
+          const next = back.views.map((v, j) => (j === back.active ? newView(model.manifest(id)) : v));
+          setViews(next);
+          anchor();
+          return;
         }
-        return clamped;
-      });
+      }
+      let v = newView(model.manifest(id));
+      const other = vs.find((x, j) => j !== i && linkKind(x, v));
+      if (st.current.linked && other) v = { ...v, slice: alignTo(other, v) };
+      setViews(vs.map((x, j) => (j === i ? v : x)));
+      setTool((x) => (x === 'swivel' ? 'pointer' : x));
+      setCine(null);
+      anchor();
     },
-    [seriesManifest]
+    [alignTo, anchor, linkKind, model, setViews]
   );
 
+  const setLayout = useCallback(
+    (id: LayoutId) => {
+      const [r, c] = LAYOUTS[id];
+      const n = r * c;
+      let vs = st.current.views;
+      if (vs.some((v) => v.mpr && v.mpr.role !== 'free')) {
+        vs = beforeMpr.current?.views ?? [newView(series[0])];
+        beforeMpr.current = null;
+      }
+      const next = vs.slice(0, n);
+      // Complète avec les séries qui ne sont pas encore affichées, en commençant par le même plan.
+      const plane = model.plane(vs[0].seriesId);
+      const free = series
+        .filter((s) => !next.some((v) => v.seriesId === s.id))
+        .sort((a, b) => Number(model.plane(b.id) === plane) - Number(model.plane(a.id) === plane));
+      while (next.length < n) {
+        let v = newView(free.shift() ?? model.manifest(vs[0].seriesId));
+        if (linkKind(next[0], v)) v = { ...v, slice: alignTo(next[0], v) };
+        next.push(v);
+      }
+      setLayoutState(id);
+      setMaxed(null);
+      if (n === 1) setLinked(false);
+      setViews(next);
+      const a = Math.min(st.current.active, n - 1);
+      st.current.active = a;
+      setActive(a);
+      anchor();
+    },
+    [alignTo, anchor, linkKind, model, series, setViews]
+  );
+
+  /* ---------- MPR et MIP ---------- */
+  const centerOf = useCallback(
+    (v: View): Vec3 => {
+      const geo = model.geometry(v.seriesId)!;
+      const s = model.manifest(v.seriesId);
+      return add(add(geo.positions[v.slice], geo.u, ((s.width - 1) / 2) * geo.sx), geo.v, ((s.height - 1) / 2) * geo.sy);
+    },
+    [model]
+  );
+  const sliceAt = useCallback(
+    (id: string, p: Vec3): number => {
+      const geo = model.geometry(id)!;
+      const s = model.manifest(id);
+      const mid = add(mul(geo.u, ((s.width - 1) / 2) * geo.sx), geo.v, ((s.height - 1) / 2) * geo.sy);
+      const n = unit(cross(geo.u, geo.v));
+      return nearest(geo.positions.map((q) => dot(add(q, mid), n)), dot(p, n));
+    },
+    [model]
+  );
+  const exitGroup = useCallback(() => {
+    const back = beforeMpr.current;
+    beforeMpr.current = null;
+    const group = st.current.views.find((v) => v.mpr);
+    if (!back) return;
+    const next = back.views.map((v) =>
+      group?.mpr && v.seriesId === group.seriesId ? { ...v, slice: sliceAt(v.seriesId, group.mpr.center) } : v
+    );
+    setLayoutState(back.layout);
+    st.current.active = back.active;
+    setActive(back.active);
+    setMaxed(null);
+    setTool('pointer');
+    setViews(next);
+    anchor();
+  }, [anchor, setViews, sliceAt]);
+
+  const warnVolume = useCallback(
+    (vol: Volume) => {
+      if (vol.gap > 2.5) say(`Coupes tous les ${vol.gap.toFixed(1).replace('.', ',')} mm : reconstruction grossière`);
+    },
+    [say]
+  );
+
+  const toggleSwivel = useCallback(async () => {
+    const i = st.current.active;
+    const v = st.current.views[i];
+    if (v.mpr && v.mpr.role !== 'free') {
+      setTool((t) => (t === 'swivel' ? 'pointer' : 'swivel'));
+      return;
+    }
+    if (v.mpr) {
+      ctl.patch(i, { mpr: null, slab: 'none', slice: sliceAt(v.seriesId, v.mpr.center) });
+      setTool('pointer');
+      return;
+    }
+    const why = model.whyNoVolume(v.seriesId);
+    if (why) return say(`MPR indisponible · ${why}`);
+    const vol = await ensureVolume(v.seriesId, v.windowKey);
+    const now = st.current.views[i];
+    if (!vol || !now || now.seriesId !== v.seriesId || now.mpr) return;
+    const geo = model.geometry(v.seriesId)!;
+    ctl.patch(i, { mpr: { role: 'free', center: centerOf(now), u: geo.u, v: geo.v } });
+    setCine(null);
+    setTool('swivel');
+    warnVolume(vol);
+  }, [centerOf, ctl, ensureVolume, model, say, sliceAt, warnVolume]);
+
+  const toggleMpr3 = useCallback(async () => {
+    const i = st.current.active;
+    if (st.current.views.some((v) => v.mpr && v.mpr.role !== 'free')) return exitGroup();
+    const v = st.current.views[i];
+    const why = model.whyNoVolume(v.seriesId);
+    if (why) return say(`MPR indisponible · ${why}`);
+    const vol = await ensureVolume(v.seriesId, v.windowKey);
+    const now = st.current.views[i];
+    if (!vol || !now || now.seriesId !== v.seriesId) return;
+    const center = now.mpr ? now.mpr.center : centerOf(now);
+    const base: View = { ...newView(model.manifest(v.seriesId)), windowKey: now.windowKey, wl: now.wl, invert: now.invert };
+    const make = (role: Plane): View => ({ ...base, mpr: { role, center, ...PLANE_AXES[role] } as MprState });
+    beforeMpr.current = {
+      views: st.current.views.map((x) => (x.mpr ? { ...x, mpr: null, slab: 'none' } : x)),
+      layout: st.current.layout,
+      active: i,
+    };
+    setLayoutState('22');
+    setMaxed(null);
+    setCine(null);
+    st.current.active = 0;
+    setActive(0);
+    setTool('pointer');
+    setViews([make('ax'), make('sag'), make('cor'), { ...base, slice: sliceAt(v.seriesId, center) }]);
+    warnVolume(vol);
+  }, [centerOf, ensureVolume, exitGroup, model, say, setViews, sliceAt, warnVolume]);
+
+  const setSlab = useCallback(
+    (mode: View['slab']) => {
+      const i = st.current.active;
+      const v = st.current.views[i];
+      if (v.slab === mode) return ctl.patch(i, { slab: 'none' });
+      const count = model.manifest(v.seriesId).sliceCount;
+      if (!v.mpr && count < 3) return say('MIP indisponible · Trop peu de coupes');
+      const step = model.geometry(v.seriesId)?.step;
+      const slabN = v.slab === 'none' && step ? Math.max(2, Math.min(count, Math.round(10 / len(step)))) : Math.min(v.slabN, count);
+      ctl.patch(i, { slab: mode, slabN });
+    },
+    [ctl, model, say]
+  );
+
+  const applyPreset = useCallback(
+    async (slot: number) => {
+      const i = st.current.active;
+      const v = st.current.views[i];
+      const p = presetsOf(archive, model.manifest(v.seriesId), v.windowKey)[slot - 1];
+      if (!p) return;
+      if (v.mpr && p.windowKey !== v.windowKey) await ensureVolume(v.seriesId, p.windowKey);
+      ctl.patch(i, { windowKey: p.windowKey, wl: p.wl });
+    },
+    [archive, ctl, ensureVolume, model]
+  );
+
+  /* ---------- Cas pédagogique ---------- */
+  const annotated = useMemo<AnnotatedSlice[]>(
+    () =>
+      series.flatMap((s) =>
+        s.slices.flatMap((sl, k) => (sl.annotations ?? []).map((a) => ({ seriesId: s.id, slice: k, label: a.label || 'Annotation' })))
+      ),
+    [series]
+  );
+  const keySlice = archive.manifest.keySliceIndex ?? annotated[0]?.slice ?? Math.floor(series[0].sliceCount / 2);
+  const showAt = useCallback(
+    (seriesId: string, slice: number, windowKey?: string) => {
+      const i = st.current.active;
+      const s = model.manifest(seriesId);
+      const cur = st.current.views[i];
+      if (cur.seriesId !== seriesId || cur.mpr) showSeries(i, seriesId);
+      const k = st.current.active;
+      const p: Partial<View> = {};
+      if (windowKey && s.availableWindows.some((w) => w.key === windowKey)) Object.assign(p, { windowKey, wl: null });
+      ctl.patch(k, p);
+      ctl.goTo(k, Math.max(0, Math.min(s.sliceCount - 1, slice)));
+    },
+    [ctl, model, showSeries]
+  );
+  const goKeySlice = useCallback(
+    () => showAt((annotated.find((a) => a.slice === keySlice) ?? annotated[0])?.seriesId ?? series[0].id, keySlice, archive.manifest.keyWindowKey),
+    [annotated, archive, keySlice, series, showAt]
+  );
+
+  const reset = useCallback(() => {
+    const i = st.current.active;
+    const v = st.current.views[i];
+    const clean: Partial<View> = { zoom: 1, panX: 0, panY: 0, rot: 0, flipH: false, flipV: false, invert: false, wl: null, slab: 'none' };
+    if (v.mpr) {
+      const geo = model.geometry(v.seriesId)!;
+      const vol = volumeOf(v);
+      setViews(
+        st.current.views.map((x, j) => {
+          if (!x.mpr || (j !== i && (v.mpr!.role === 'free' || x.mpr.role === 'free'))) return x;
+          const axes = x.mpr.role === 'free' ? { u: geo.u, v: geo.v } : PLANE_AXES[x.mpr.role];
+          return { ...x, ...clean, mpr: { ...x.mpr, ...axes, center: vol?.center ?? x.mpr.center } };
+        })
+      );
+    } else ctl.patch(i, clean);
+  }, [ctl, model, setViews, volumeOf]);
+
+  const removeGraphics = useCallback(
+    (all: boolean) => {
+      const { graphics: g, selected: id } = st.current;
+      if (!all && !id) return;
+      const next = all ? [] : g.filter((x) => x.id !== id);
+      if (next.length !== g.length) ctl.commitGraphics(next, true);
+      ctl.select(null);
+    },
+    [ctl]
+  );
+
+  const pickTool = useCallback(
+    (t: Tool) => {
+      setPop(null);
+      setTool((c) => (c === t && t !== 'pointer' ? 'pointer' : t));
+      if (isDrawTool(t)) setShowGraphics(true);
+    },
+    []
+  );
+
+  const toggleLink = useCallback(() => {
+    if (st.current.linked) {
+      setLinked(false);
+      return;
+    }
+    if (st.current.views.length < 2) {
+      setLayout('12');
+    }
+    const vs = st.current.views;
+    const a = vs[st.current.active];
+    if (vs.length > 1 && !vs.some((v, j) => j !== st.current.active && linkKind(a, v))) {
+      say('Plans différents : seules les lignes de repère sont utilisables');
+      return;
+    }
+    setViews(vs.map((v, j) => (j === st.current.active ? v : { ...v, slice: alignTo(a, v) })));
+    anchor();
+    setLinked(true);
+  }, [alignTo, anchor, linkKind, say, setLayout, setViews]);
+
+  const oneToOne = useCallback(() => {
+    const i = st.current.active;
+    const v = st.current.views[i];
+    const el = root.current!.querySelector(`[data-viewport="${i}"]`)!;
+    const p = shownPlane(model, v, volumeOf(v));
+    const odd = v.rot % 2 === 1;
+    const h = p.H * (p.py / p.px);
+    const fit = Math.min(el.clientWidth / (odd ? h : p.W), el.clientHeight / (odd ? p.W : h));
+    ctl.patch(i, { zoom: 1 / (window.devicePixelRatio || 1) / fit, panX: 0, panY: 0 });
+  }, [ctl, model, volumeOf]);
+
+  const fullscreen = useCallback(() => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else if (root.current?.requestFullscreen) root.current.requestFullscreen().catch(() => say('Plein écran indisponible ici'));
+    else say('Plein écran indisponible sur cet appareil');
+  }, [say]);
+
+  const run = useCallback(
+    (id: ActionId) => {
+      const i = st.current.active;
+      const v = st.current.views[i];
+      const count = model.manifest(v.seriesId).sliceCount;
+      const order = series.map((s) => s.id);
+      const step = (d: number) => showSeries(i, order[(order.indexOf(v.seriesId) + d + order.length) % order.length]);
+      const moveHistory = (from: 'undo' | 'redo', to: 'undo' | 'redo') => {
+        const h = history.current;
+        let g = h[from].pop();
+        while (g && g === st.current.graphics) g = h[from].pop();
+        if (!g) return;
+        h[to].push(st.current.graphics);
+        ctl.commitGraphics(g, false);
+        ctl.select(null);
+      };
+      switch (id) {
+        case 'preset1': return void applyPreset(1);
+        case 'preset2': return void applyPreset(2);
+        case 'preset3': return void applyPreset(3);
+        case 'mprSwivel': return void toggleSwivel();
+        case 'mpr3': return void toggleMpr3();
+        case 'mip': return setSlab('mip');
+        case 'slabUp': return v.slab !== 'none' ? ctl.slab(i, 1) : undefined;
+        case 'slabDown': return v.slab !== 'none' ? ctl.slab(i, -1) : undefined;
+        case 'pointer': case 'window': case 'zoom': case 'pan': case 'line': case 'angle': case 'ellipse':
+        case 'arrow': case 'text': case 'calibrate': return pickTool(id);
+        case 'undo': return moveHistory('undo', 'redo');
+        case 'redo': return moveHistory('redo', 'undo');
+        case 'delete': return removeGraphics(false);
+        case 'graphics': return setShowGraphics((x) => !x);
+        case 'next': return ctl.scroll(i, 1);
+        case 'prev': return ctl.scroll(i, -1);
+        case 'next10': return ctl.scroll(i, 10);
+        case 'prev10': return ctl.scroll(i, -10);
+        case 'first': return ctl.goTo(i, 0);
+        case 'last': return ctl.goTo(i, count - 1);
+        case 'cine': return count > 1 && !v.mpr ? setCine((c) => (c === null ? i : null)) : undefined;
+        case 'keySlice': return goKeySlice();
+        case 'nextSeries': return step(1);
+        case 'prevSeries': return step(-1);
+        case 'nextView': return ctl.activate((i + 1) % st.current.views.length);
+        case 'maximize': return ctl.maximize(i);
+        case 'fullscreen': return fullscreen();
+        case 'layout11': return setLayout('11');
+        case 'layout12': return setLayout('12');
+        case 'layout13': return setLayout('13');
+        case 'layout22': return setLayout('22');
+        case 'layout23': return setLayout('23');
+        case 'link': return toggleLink();
+        case 'unlink': return setLinked(false);
+        case 'refLines': return setRefLines((x) => !x);
+        case 'reset': return reset();
+        case 'fit': return ctl.patch(i, { zoom: 1, panX: 0, panY: 0 });
+        case 'oneToOne': return oneToOne();
+        case 'invert': return ctl.patch(i, { invert: !v.invert });
+        // Miroirs exprimés à l'écran, même après une rotation.
+        case 'flipH': return ctl.patch(i, v.rot % 2 ? { flipV: !v.flipV } : { flipH: !v.flipH });
+        case 'flipV': return ctl.patch(i, v.rot % 2 ? { flipH: !v.flipH } : { flipV: !v.flipV });
+        case 'rotR': return ctl.patch(i, { rot: (v.rot + 1) % 4 });
+        case 'rotL': return ctl.patch(i, { rot: (v.rot + 3) % 4 });
+        case 'overlay': return setOverlay((x) => !x);
+        case 'strip': return setStrip((x) => !x);
+        case 'teaching': return embedded ? undefined : setTeaching((x) => !x);
+        case 'annotations': return setShowAnnotations((x) => !x);
+        case 'help': return setHelp((x) => !x);
+      }
+    },
+    [applyPreset, ctl, embedded, fullscreen, goKeySlice, model, oneToOne, pickTool, removeGraphics, reset, series,
+      setLayout, setSlab, showSeries, toggleLink, toggleMpr3, toggleSwivel]
+  );
+
+  /* ---------- Clavier ---------- */
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLSelectElement
-      ) {
+    const down = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) return;
+      if (e.key === 'Escape') {
+        if (menu || pop || help) {
+          setMenu(null);
+          setPop(null);
+          setHelp(false);
+        } else {
+          setTool('pointer');
+          ctl.select(null);
+        }
         return;
       }
-
-      const key = e.key.toLowerCase();
-      pressedKeysRef.current.add(key);
-
-      if (key === 'w') {
-        setActiveKeyMode('w');
-      } else if (e.code === 'Space') {
+      if (ask) return;
+      if (e.code === 'Space' && !e.altKey) {
         e.preventDefault();
-        pressedKeysRef.current.add('space');
-        setActiveKeyMode('space');
-      } else if (key === 'z') {
-        setActiveKeyMode('z');
-      } else if (key === 'f') {
-        setWindowToolActive((prev) => {
-          const next = !prev;
-          if (next) setRulerActive(false);
-          return next;
-        });
-      } else if (key === 'a') {
-        setShowAnnotations((prev) => !prev);
-      } else if (key === 'r') {
-        resetView();
-      } else if (key === '1' || key === '2' || key === '3') {
-        if (!seriesManifest) return;
-        const wins = seriesManifest.availableWindows;
-        if (key === '1') {
-          const boneWin = wins.find((w) => w.key === 'bone') || wins[0];
-          if (boneWin) setActiveWindowKey(boneWin.key);
-        } else if (key === '2') {
-          const softWin = wins.find((w) => w.key === 'soft') || wins[1] || wins[0];
-          if (softWin) setActiveWindowKey(softWin.key);
-        } else if (key === '3' && wins[2]) {
-          setActiveWindowKey(wins[2].key);
-        }
-      } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
-        e.preventDefault();
-        changeSlice(sliceIndex + 1);
-      } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        changeSlice(sliceIndex - 1);
+        space.current = true;
+        return;
       }
+      const combo = comboOf(e);
+      if (!combo) return;
+      const hit = (Object.keys(bindings) as ActionId[]).find((id) => bindings[id].includes(combo));
+      if (!hit || (help && hit !== 'help')) return;
+      e.preventDefault();
+      if (e.repeat && !['next', 'prev', 'next10', 'prev10', 'slabUp', 'slabDown', 'undo', 'redo'].includes(hit)) return;
+      setMenu(null);
+      setPop(null);
+      run(hit);
     };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      const key = e.key.toLowerCase();
-      pressedKeysRef.current.delete(key);
-      if (e.code === 'Space') {
-        pressedKeysRef.current.delete('space');
-      }
-      if (pressedKeysRef.current.has('w')) setActiveKeyMode('w');
-      else if (pressedKeysRef.current.has('space')) setActiveKeyMode('space');
-      else if (pressedKeysRef.current.has('z')) setActiveKeyMode('z');
-      else setActiveKeyMode('none');
+    const up = (e: KeyboardEvent) => {
+      if (e.code === 'Space') space.current = false;
     };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
+    const blur = () => {
+      space.current = false;
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', blur);
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', blur);
     };
-  }, [seriesManifest, sliceIndex, changeSlice, resetView]);
+  }, [ask, bindings, ctl, help, menu, pop, run]);
 
-  const computeDistanceMm = useCallback(
-    (x1: number, y1: number, x2: number, y2: number): number => {
-      const spacing = seriesManifest?.pixelSpacing || [1, 1];
-      return Math.sqrt(
-        Math.pow((x2 - x1) * spacing[1], 2) + Math.pow((y2 - y1) * spacing[0], 2)
-      );
-    },
-    [seriesManifest]
-  );
-
-  const currentSliceKey = `${activeSeriesId}_${sliceIndex}`;
-  const currentMeasurements = useMemo(
-    () => measurementsBySlice[currentSliceKey] || [],
-    [measurementsBySlice, currentSliceKey]
-  );
-
-  const getCanvasTransform = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !seriesManifest) {
-      return { scale: 1, offsetX: 0, offsetY: 0 };
-    }
-    const cw = canvas.width;
-    const ch = canvas.height;
-    const iw = seriesManifest.width;
-    const ih = seriesManifest.height;
-
-    const baseScale = Math.min(cw / iw, ch / ih) * 0.94;
-    const finalScale = baseScale * zoom;
-    const offsetX = (cw - iw * finalScale) / 2 + pan.x;
-    const offsetY = (ch - ih * finalScale) / 2 + pan.y;
-
-    return { scale: finalScale, offsetX, offsetY };
-  }, [seriesManifest, zoom, pan]);
-
-  const screenToImageCoords = useCallback(
-    (clientX: number, clientY: number): { x: number; y: number } => {
-      const canvas = canvasRef.current;
-      if (!canvas || !seriesManifest) return { x: 0, y: 0 };
-      const rect = canvas.getBoundingClientRect();
-      const sx = (clientX - rect.left) * (canvas.width / rect.width);
-      const sy = (clientY - rect.top) * (canvas.height / rect.height);
-      const { scale, offsetX, offsetY } = getCanvasTransform();
-      const ix = Math.max(0, Math.min(seriesManifest.width, (sx - offsetX) / scale));
-      const iy = Math.max(0, Math.min(seriesManifest.height, (sy - offsetY) / scale));
-      return { x: ix, y: iy };
-    },
-    [seriesManifest, getCanvasTransform]
-  );
-
+  /* ---------- Ciné ---------- */
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const viewport = viewportRef.current;
-    if (!canvas || !viewport || !activeSeriesData || !seriesManifest) return;
+    if (cine === null) return;
+    const id = setInterval(() => {
+      const v = st.current.views[cine];
+      if (!v || v.mpr) return setCine(null);
+      const n = model.manifest(v.seriesId).sliceCount;
+      const next = (v.slice + 1) % n;
+      if (archive.frames.hasHd(v.seriesId) || archive.frames.peek(v.seriesId, v.windowKey, next)) ctl.goTo(cine, next);
+      else void archive.frames.load(v.seriesId, v.windowKey, next);
+    }, 1000 / fps);
+    return () => clearInterval(id);
+  }, [archive, cine, ctl, fps, model]);
 
-    const dpr = window.devicePixelRatio || 1;
-    const rect = viewport.getBoundingClientRect();
-    const cw = Math.max(1, Math.floor(rect.width * dpr));
-    const ch = Math.max(1, Math.floor(rect.height * dpr));
-
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw;
-      canvas.height = ch;
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.clearRect(0, 0, cw, ch);
-
-    const frames =
-      activeSeriesData.framesByWindow[activeWindowKey] ||
-      Object.values(activeSeriesData.framesByWindow)[0] ||
-      [];
-    const bitmap = frames[sliceIndex];
-
-    const { scale, offsetX, offsetY } = getCanvasTransform();
-
-    if (bitmap) {
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(
-        offsetX,
-        offsetY,
-        seriesManifest.width * scale,
-        seriesManifest.height * scale
-      );
-      ctx.drawImage(
-        bitmap,
-        offsetX,
-        offsetY,
-        seriesManifest.width * scale,
-        seriesManifest.height * scale
-      );
-      ctx.restore();
-    }
-
-    const sliceObj = seriesManifest.slices[sliceIndex];
-    if (showAnnotations && sliceObj?.annotations && sliceObj.annotations.length > 0) {
-      for (const ann of sliceObj.annotations) {
-        drawViewerAnnotation(
-          ctx,
-          ann,
-          seriesManifest.width,
-          seriesManifest.height,
-          scale,
-          offsetX,
-          offsetY,
-          dpr
-        );
-      }
-    }
-
-    if (currentMeasurements.length > 0) {
-      for (const m of currentMeasurements) {
-        drawMeasurementLine(ctx, m, scale, offsetX, offsetY, dpr, computeDistanceMm);
-      }
-    }
-
-    ctx.restore();
-  }, [
-    activeSeriesData,
-    seriesManifest,
-    activeWindowKey,
-    sliceIndex,
-    zoom,
-    pan,
-    contrast,
-    brightness,
-    showAnnotations,
-    currentMeasurements,
-    getCanvasTransform,
-    computeDistanceMm,
-  ]);
-
+  /* ---------- Pont avec TPack Cases (inchangé) ---------- */
+  const activeView = views[Math.min(active, views.length - 1)];
   useEffect(() => {
-    const viewport = viewportRef.current;
-    if (!viewport) return;
-    const ro = new ResizeObserver(() => {
-      setPan((p) => ({ ...p }));
-    });
-    ro.observe(viewport);
-    return () => ro.disconnect();
+    const onMessage = (event: MessageEvent) => {
+      const d = event.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.type === 'TPACK_GOTO') {
+        const v = st.current.views[st.current.active];
+        const id = typeof d.seriesId === 'string' && archive.seriesMap[d.seriesId] ? d.seriesId : v.seriesId;
+        showAt(id, typeof d.sliceIndex === 'number' ? d.sliceIndex : id === v.seriesId ? v.slice : 0, typeof d.windowKey === 'string' ? d.windowKey : undefined);
+        if (typeof d.showAnnotations === 'boolean') setShowAnnotations(d.showAnnotations);
+      } else if (d.type === 'TPACK_RESET_VIEW') reset();
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [archive, reset, showAt]);
+  useEffect(() => {
+    if (window.parent === window) return;
+    window.parent.postMessage(
+      {
+        type: 'TPACK_VIEWER_STATE',
+        caseId: archive.manifest.caseId,
+        seriesId: activeView.seriesId,
+        windowKey: activeView.windowKey,
+        sliceIndex: activeView.slice,
+        sliceCount: model.manifest(activeView.seriesId).sliceCount,
+      },
+      '*'
+    );
+  }, [archive, activeView, model]);
+  useEffect(() => window.focus(), []);
+
+  /* ---------- Rendu ---------- */
+  const key = (id: ActionId) => (bindings[id][0] ? prettyCombo(bindings[id][0]) : '');
+  const tip = (text: string, id?: ActionId) => (id && key(id) ? `${text} (${key(id)})` : text);
+  const changeBindings = useCallback((b: Bindings | null) => {
+    saveBindings(b);
+    setBindings(b ?? defaultBindings());
   }, []);
-
-  // Gestion native { passive: false } du Trackpad sur Ordinateur
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    if (!viewport) return;
-
-    const applyCursorCenteredZoom = (
-      zoomRatio: number,
-      clientX: number,
-      clientY: number
-    ) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const cursorOffsetX = (clientX - (rect.left + rect.width / 2)) * dpr;
-      const cursorOffsetY = (clientY - (rect.top + rect.height / 2)) * dpr;
-
-      setZoom((prevZoom) => {
-        const nextZoom = Math.max(0.4, Math.min(10, prevZoom * zoomRatio));
-        const effectiveRatio = nextZoom / prevZoom;
-        setPan((prevPan) => ({
-          x: cursorOffsetX - (cursorOffsetX - prevPan.x) * effectiveRatio,
-          y: cursorOffsetY - (cursorOffsetY - prevPan.y) * effectiveRatio,
-        }));
-        return nextZoom;
-      });
-    };
-
-    const handleNativeWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.ctrlKey || e.metaKey) {
-        const zoomFactor = Math.exp(-e.deltaY * 0.012);
-        applyCursorCenteredZoom(zoomFactor, e.clientX, e.clientY);
-        return;
-      }
-
-      const THRESHOLD_PX = 15;
-      wheelDeltaAccumulatorRef.current += e.deltaY;
-
-      if (Math.abs(wheelDeltaAccumulatorRef.current) >= THRESHOLD_PX) {
-        const steps = Math.trunc(wheelDeltaAccumulatorRef.current / THRESHOLD_PX);
-        const clampedStep = Math.sign(steps) * Math.min(2, Math.abs(steps));
-        wheelDeltaAccumulatorRef.current -= steps * THRESHOLD_PX;
-        changeSlice(sliceIndex + clampedStep, false);
-      }
-    };
-
-    let lastSafariGestureScale = 1;
-    const handleGestureStart = (e: Event) => {
-      e.preventDefault();
-      const ge = e as unknown as { scale?: number };
-      lastSafariGestureScale = ge.scale || 1;
-    };
-
-    const handleGestureChange = (e: Event) => {
-      e.preventDefault();
-      const ge = e as unknown as { scale?: number; clientX?: number; clientY?: number };
-      const currentScale = ge.scale || 1;
-      if (lastSafariGestureScale > 0) {
-        const ratio = currentScale / lastSafariGestureScale;
-        const rect = viewport.getBoundingClientRect();
-        const cx = ge.clientX ?? rect.left + rect.width / 2;
-        const cy = ge.clientY ?? rect.top + rect.height / 2;
-        applyCursorCenteredZoom(ratio, cx, cy);
-      }
-      lastSafariGestureScale = currentScale;
-    };
-
-    const handleGestureEnd = (e: Event) => {
-      e.preventDefault();
-      lastSafariGestureScale = 1;
-    };
-
-    const preventGlobalPagePinch = (e: WheelEvent) => {
-      if (e.ctrlKey) {
-        e.preventDefault();
-      }
-    };
-
-    const preventTouchScroll = (e: TouchEvent) => {
-      e.preventDefault();
-    };
-
-    viewport.addEventListener('wheel', handleNativeWheel, { passive: false });
-    viewport.addEventListener('touchmove', preventTouchScroll, { passive: false });
-    viewport.addEventListener('gesturestart', handleGestureStart, { passive: false });
-    viewport.addEventListener('gesturechange', handleGestureChange, { passive: false });
-    viewport.addEventListener('gestureend', handleGestureEnd, { passive: false });
-    window.addEventListener('wheel', preventGlobalPagePinch, { passive: false });
-
-    return () => {
-      viewport.removeEventListener('wheel', handleNativeWheel);
-      viewport.removeEventListener('touchmove', preventTouchScroll);
-      viewport.removeEventListener('gesturestart', handleGestureStart);
-      viewport.removeEventListener('gesturechange', handleGestureChange);
-      viewport.removeEventListener('gestureend', handleGestureEnd);
-      window.removeEventListener('wheel', preventGlobalPagePinch);
-    };
-  }, [sliceIndex, changeSlice]);
-
-  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (isScrubbingRef.current) return;
-    // Empêche le défilement automatique du navigateur lors du clic molette (bouton du milieu = 1)
-    if (e.button === 1) {
-      e.preventDefault();
-    }
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Certaines implémentations mobiles n'acceptent pas setPointerCapture sur touch
-    }
-    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    hasWindowDraggedRef.current = false;
-
-    if (activePointersRef.current.size === 2) {
-      if (creatingMeasureId) {
-        const cancelId = creatingMeasureId;
-        setMeasurementsBySlice((prev) => ({
-          ...prev,
-          [currentSliceKey]: (prev[currentSliceKey] || []).filter((m) => m.id !== cancelId),
-        }));
-        setCreatingMeasureId(null);
-      }
-      setActiveDragHandle(null);
-
-      const pts = Array.from(activePointersRef.current.values());
-      lastPinchDistRef.current = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      lastPinchMidRef.current = {
-        x: (pts[0].x + pts[1].x) / 2,
-        y: (pts[0].y + pts[1].y) / 2,
-      };
-      return;
-    }
-
-    lastDragPosRef.current = { x: e.clientX, y: e.clientY };
-    touchScrollAccumulatorRef.current = 0;
-
-    if (
-      rulerActive &&
-      activeKeyMode === 'none' &&
-      e.button === 0 &&
-      activePointersRef.current.size === 1
-    ) {
-      const imgPt = screenToImageCoords(e.clientX, e.clientY);
-      const { scale } = getCanvasTransform();
-      const hitRadiusImg = 18 / Math.max(0.2, scale);
-
-      for (const m of currentMeasurements) {
-        if (Math.hypot(imgPt.x - m.x1, imgPt.y - m.y1) <= hitRadiusImg) {
-          setActiveDragHandle({ measureId: m.id, endpoint: 'p1' });
-          return;
-        }
-        if (Math.hypot(imgPt.x - m.x2, imgPt.y - m.y2) <= hitRadiusImg) {
-          setActiveDragHandle({ measureId: m.id, endpoint: 'p2' });
-          return;
-        }
-      }
-
-      const newId = `m_${Date.now()}`;
-      const newMeasure: MeasurementLine = {
-        id: newId,
-        x1: imgPt.x,
-        y1: imgPt.y,
-        x2: imgPt.x,
-        y2: imgPt.y,
-      };
-      setMeasurementsBySlice((prev) => ({
-        ...prev,
-        [currentSliceKey]: [...(prev[currentSliceKey] || []), newMeasure],
-      }));
-      setCreatingMeasureId(newId);
-    }
+  const [rows, cols] = maxed !== null ? [1, 1] : LAYOUTS[layout];
+  const groupOn = views.some((v) => v.mpr && v.mpr.role !== 'free');
+  const presets = presetsOf(archive, model.manifest(activeView.seriesId), activeView.windowKey);
+  const measuring = isDrawTool(tool);
+  const openPop = (kind: 'presets' | 'layout' | 'measure') => (e: React.MouseEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const below = r.bottom + 6;
+    setPop((p) => (p?.kind === kind ? null : { kind, x: r.left - 4, y: below > window.innerHeight - 90 ? r.top - 260 : below }));
   };
-
-  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!activePointersRef.current.has(e.pointerId)) return;
-    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    const dpr = window.devicePixelRatio || 1;
-
-    if (activePointersRef.current.size === 2) {
-      const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const mid = {
-        x: (pts[0].x + pts[1].x) / 2,
-        y: (pts[0].y + pts[1].y) / 2,
-      };
-
-      if (lastPinchMidRef.current) {
-        const dMidX = mid.x - lastPinchMidRef.current.x;
-        const dMidY = mid.y - lastPinchMidRef.current.y;
-        setPan((p) => ({
-          x: p.x + dMidX * dpr,
-          y: p.y + dMidY * dpr,
-        }));
-      }
-
-      if (lastPinchDistRef.current && lastPinchDistRef.current > 8) {
-        const ratio = dist / lastPinchDistRef.current;
-        setZoom((z) => Math.max(0.4, Math.min(8, z * ratio)));
-      }
-
-      lastPinchDistRef.current = dist;
-      lastPinchMidRef.current = mid;
-      return;
-    }
-
-    const prevPos = lastDragPosRef.current;
-    if (!prevPos) return;
-    const dx = e.clientX - prevPos.x;
-    const dy = e.clientY - prevPos.y;
-    lastDragPosRef.current = { x: e.clientX, y: e.clientY };
-
-    if (activeDragHandle) {
-      const imgPt = screenToImageCoords(e.clientX, e.clientY);
-      setMeasurementsBySlice((prev) => ({
-        ...prev,
-        [currentSliceKey]: (prev[currentSliceKey] || []).map((m) =>
-          m.id === activeDragHandle.measureId
-            ? activeDragHandle.endpoint === 'p1'
-              ? { ...m, x1: imgPt.x, y1: imgPt.y }
-              : { ...m, x2: imgPt.x, y2: imgPt.y }
-            : m
-        ),
-      }));
-      return;
-    }
-
-    if (creatingMeasureId) {
-      const imgPt = screenToImageCoords(e.clientX, e.clientY);
-      setMeasurementsBySlice((prev) => ({
-        ...prev,
-        [currentSliceKey]: (prev[currentSliceKey] || []).map((m) =>
-          m.id === creatingMeasureId ? { ...m, x2: imgPt.x, y2: imgPt.y } : m
-        ),
-      }));
-      return;
-    }
-
-    // Fenêtrage interactif (Contraste horizontal / Luminosité verticale) :
-    // - Soit en maintenant le clic molette ((e.buttons & 4) !== 0)
-    // - Soit lorsque le bouton "Fenêtrage" (windowToolActive) est activé (clic-glisser souris ou pan 1 doigt sur téléphone)
-    // - Soit en maintenant la touche W
-    if (
-      activeKeyMode === 'w' ||
-      (e.buttons & 4) !== 0 ||
-      windowToolActive
-    ) {
-      if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
-        hasWindowDraggedRef.current = true;
-      }
-      setContrast((c) => Math.max(0.3, Math.min(3.0, c + dx * 0.006)));
-      setBrightness((b) => Math.max(0.3, Math.min(2.5, b - dy * 0.006)));
-      return;
-    }
-
-    if (activeKeyMode === 'z') {
-      setZoom((z) => Math.max(0.4, Math.min(8, z * (1 - dy * 0.008))));
-      return;
-    }
-
-    // Sur ordinateur (souris) : clic gauche maintenu (ou clic droit / Espace) = Pan (déplacement de l'image)
-    if (
-      activeKeyMode === 'space' ||
-      (e.buttons & 2) !== 0 ||
-      (!rulerActive && !windowToolActive && e.pointerType === 'mouse' && (e.buttons & 1) !== 0)
-    ) {
-      setPan((p) => ({
-        x: p.x + dx * dpr,
-        y: p.y + dy * dpr,
-      }));
-      return;
-    }
-
-    // Sur tactile (téléphone / tablette) : 1 doigt fait défiler les coupes
-    if (!rulerActive && !windowToolActive && e.pointerType === 'touch') {
-      const SLICE_SCROLL_STEP_PX = 11;
-      touchScrollAccumulatorRef.current += dy;
-      if (Math.abs(touchScrollAccumulatorRef.current) >= SLICE_SCROLL_STEP_PX) {
-        const deltaSlices = Math.trunc(
-          touchScrollAccumulatorRef.current / SLICE_SCROLL_STEP_PX
-        );
-        touchScrollAccumulatorRef.current -= deltaSlices * SLICE_SCROLL_STEP_PX;
-        changeSlice(sliceIndex + deltaSlices, true);
-      }
-    }
-  };
-
-  const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    activePointersRef.current.delete(e.pointerId);
-    if (activePointersRef.current.size < 2) {
-      lastPinchDistRef.current = null;
-      lastPinchMidRef.current = null;
-    }
-    if (activePointersRef.current.size === 1) {
-      const remaining = Array.from(activePointersRef.current.values())[0];
-      lastDragPosRef.current = { x: remaining.x, y: remaining.y };
-      touchScrollAccumulatorRef.current = 0;
-    } else if (activePointersRef.current.size === 0) {
-      lastDragPosRef.current = null;
-      touchScrollAccumulatorRef.current = 0;
-      if (windowToolActive && hasWindowDraggedRef.current) {
-        setWindowToolActive(false);
-        hasWindowDraggedRef.current = false;
-      }
-    }
-    setActiveDragHandle(null);
-    setCreatingMeasureId(null);
-  };
-
-  const handleViewportPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
-    activePointersRef.current.delete(e.pointerId);
-    if (activePointersRef.current.size < 2) {
-      lastPinchDistRef.current = null;
-      lastPinchMidRef.current = null;
-    }
-    if (activePointersRef.current.size === 0) {
-      lastDragPosRef.current = null;
-      touchScrollAccumulatorRef.current = 0;
-    }
-    setActiveDragHandle(null);
-    setCreatingMeasureId(null);
-  };
-
-  const updateSliceFromScrubY = (clientY: number) => {
-    const track = scrubTrackRef.current;
-    if (!track || !seriesManifest) return;
-    const rect = track.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
-    const targetSlice = Math.round(ratio * (seriesManifest.sliceCount - 1));
-    changeSlice(targetSlice, true);
-  };
-
-  const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    isScrubbingRef.current = true;
-    updateSliceFromScrubY(e.clientY);
-  };
-
-  const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isScrubbingRef.current) return;
-    e.stopPropagation();
-    updateSliceFromScrubY(e.clientY);
-  };
-
-  const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    isScrubbingRef.current = false;
-  };
-
-  const progressRatio =
-    seriesManifest && seriesManifest.sliceCount > 1
-      ? sliceIndex / (seriesManifest.sliceCount - 1)
-      : 0;
+  const btn = (on: boolean, id: ActionId, text: string, icon: React.ReactNode, extra = '') => (
+    <button type="button" className={`tb ${on ? 'on' : ''} ${extra}`} title={tip(text, id)} aria-label={text} aria-pressed={on} data-act={id} onClick={() => run(id)}>
+      {icon}
+    </button>
+  );
+  const item = (id: ActionId, text: string, icon: React.ReactNode, on = false, off = false) => (
+    <button type="button" disabled={off} className={on ? 'on' : ''} data-act={id} onClick={() => { setMenu(null); setPop(null); run(id); }}>
+      {icon}
+      <span>{text}</span>
+      <kbd>{key(id)}</kbd>
+    </button>
+  );
+  const why = model.whyNoVolume(activeView.seriesId);
 
   return (
     <div
-      className="relative w-full h-full flex flex-col bg-black text-slate-100 select-none overflow-hidden"
+      ref={root}
+      className={`ws ${strip && series.length > 1 ? 'with-strip' : ''}`}
+      data-no-ptr
+      onClickCapture={(e) => (e.target as HTMLElement).closest('button')?.blur()}
       onDragOver={(e) => e.preventDefault()}
       onDrop={async (e) => {
         e.preventDefault();
+        e.stopPropagation();
         const file = e.dataTransfer.files?.[0];
-        if (file) {
-          const loaded = await loadTPackFromFile(file);
-          onLoadNewArchive(loaded);
+        if (!file) return;
+        try {
+          onLoadNewArchive(await loadTPackFromFile(file));
+        } catch (err) {
+          say(err instanceof Error ? err.message : 'Fichier illisible');
         }
       }}
     >
-      <input
-        ref={tpackInputRef}
-        type="file"
-        accept=".tpack,.zip,application/zip,application/octet-stream"
-        className="hidden"
-        onChange={async (e) => {
-          const file = e.target.files?.[0];
-          if (file) {
-            const loaded = await loadTPackFromFile(file);
-            onLoadNewArchive(loaded);
-          }
-        }}
-      />
-
-      {/* CONTENEUR PRINCIPAL : ZONE D'IMAGE + VOLET PÉDAGOGIQUE PLIABLE À DROITE */}
-      <div className="relative flex-1 min-h-0 w-full flex bg-black overflow-hidden">
-        {/* ZONE D'IMAGE CENTRALE PLEIN ÉCRAN */}
-        <div
-          ref={viewportRef}
-          onPointerDown={handleViewportPointerDown}
-          onPointerMove={handleViewportPointerMove}
-          onPointerUp={handleViewportPointerUp}
-          onPointerCancel={handleViewportPointerCancel}
-          style={{
-            touchAction: 'none',
-            overscrollBehavior: 'none',
-            WebkitUserSelect: 'none',
-          }}
-          className={`relative flex-1 min-w-0 min-h-0 h-full bg-black overflow-hidden touch-none ${
-            rulerActive
-              ? 'cursor-crosshair'
-              : activeKeyMode === 'space'
-              ? 'cursor-grabbing'
-              : windowToolActive || activeKeyMode === 'w'
-              ? 'cursor-move'
-              : activeKeyMode === 'z'
-              ? 'cursor-zoom-in'
-              : 'cursor-grab active:cursor-grabbing'
-          }`}
-        >
-          <canvas
-            ref={canvasRef}
-            style={
-              contrast !== 1.0 || brightness !== 1.0
-                ? {
-                    filter: `brightness(${Math.round(brightness * 100)}%) contrast(${Math.round(
-                      contrast * 100
-                    )}%)`,
-                    WebkitFilter: `brightness(${Math.round(
-                      brightness * 100
-                    )}%) contrast(${Math.round(contrast * 100)}%)`,
-                  }
-                : undefined
-            }
-            className="w-full h-full block"
-          />
-
-          {/* HUD Ultra-Compact en haut à gauche */}
-          {seriesManifest && (
-            <div className="absolute top-2.5 left-2.5 pointer-events-none flex items-center gap-2 bg-slate-950/75 backdrop-blur border border-slate-800/80 rounded-lg px-2.5 py-1 text-xs font-mono shadow">
-              <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-bold text-[10px]">
-                {seriesManifest.modality}
-              </span>
-              <span className="text-white font-semibold">
-                {sliceIndex + 1} / {seriesManifest.sliceCount}
-              </span>
-              {zoom !== 1 && (
-                <span className="text-[11px] text-amber-300">{zoom.toFixed(1)}×</span>
-              )}
-              {(contrast !== 1 || brightness !== 1 || windowToolActive) && (
-                <span className="text-[10px] text-cyan-300">
-                  C:{Math.round(contrast * 100)}% L:{Math.round(brightness * 100)}%
-                </span>
-              )}
-            </div>
-          )}
-
-          {/* SCRUB BAR LATÉRALE DROITE (Plus fine et compacte sur téléphone) */}
-          <div
-            ref={scrubTrackRef}
-            onPointerDown={handleScrubPointerDown}
-            onPointerMove={handleScrubPointerMove}
-            onPointerUp={handleScrubPointerUp}
-            onPointerCancel={handleScrubPointerUp}
-            style={{
-              touchAction: 'none',
-              overscrollBehavior: 'none',
-            }}
-            className="w-4 sm:w-8 h-[50%] sm:h-[68%] absolute right-1 sm:right-1.5 top-1/2 -translate-y-1/2 z-20 rounded-full bg-slate-950/65 sm:bg-slate-950/80 backdrop-blur border border-slate-800/80 hover:border-cyan-500/50 shadow-xl flex flex-col items-center justify-between py-1.5 sm:py-2.5 cursor-ns-resize select-none"
-          >
-            <div className="text-[8px] sm:text-[10px] font-mono font-bold text-cyan-300 leading-none">
-              {sliceIndex + 1}
-            </div>
-
-            <div className="relative flex-1 w-1 sm:w-1.5 my-1 sm:my-2 bg-slate-800/90 rounded-full">
-              <div
-                style={{ height: `${progressRatio * 100}%` }}
-                className="w-full bg-cyan-400 rounded-full transition-none"
-              />
-              <div
-                style={{ top: `${progressRatio * 100}%` }}
-                className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 w-2.5 h-2 sm:w-5 sm:h-3 rounded-full bg-cyan-300 border border-slate-950 shadow"
-              />
-            </div>
-
-            <div className="text-[8px] sm:text-[10px] font-mono text-slate-500 leading-none">
-              {seriesManifest?.sliceCount || 1}
-            </div>
-          </div>
+      <div className="bar" role="toolbar" aria-label="Outils">
+        {btn(tool === 'pointer', 'pointer', 'Pointeur : défiler, sélectionner', <MousePointer2 />)}
+        <div className="split">
+          {btn(tool === 'window', 'window', 'Fenêtrage', <Contrast />)}
+          <button type="button" className="tb caret" title="Préréglages" aria-label="Préréglages" onClick={openPop('presets')}><ChevronDown /></button>
         </div>
-
-        {/* VOLET PÉDAGOGIQUE PLIABLE À DROITE (Clinique, Coupe Clé, Annotations & Diagnostic masqué/révélé) */}
-        {isPedagogicalPanelOpen && (
-          <aside className="w-64 sm:w-72 h-full bg-[#0B101B]/95 backdrop-blur-md border-l border-slate-800 p-3.5 overflow-y-auto flex flex-col gap-3 z-30 absolute right-0 top-0 bottom-0 md:static shrink-0 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <GraduationCap className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span className="text-xs font-bold text-white truncate">
-                  {archive.manifest.title || 'Cas Pédagogique'}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsPedagogicalPanelOpen(false)}
-                className="p-1 rounded text-slate-400 hover:text-white cursor-pointer"
-                title="Replier le volet pédagogique"
-              >
-                <PanelRightClose className="w-4 h-4" />
-              </button>
-            </div>
-
-            {archive.manifest.anatomicalRegion && (
-              <div className="flex items-center gap-1.5">
-                <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-mono font-bold text-[10px]">
-                  {archive.manifest.modality}
-                </span>
-                <span className="text-xs text-slate-300 truncate">
-                  {archive.manifest.anatomicalRegion}
-                </span>
-              </div>
-            )}
-
-            {/* Contexte Clinique */}
-            <div className="space-y-1">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Contexte Clinique
-              </div>
-              <p className="text-xs text-slate-200 leading-snug bg-slate-900/70 p-2.5 rounded-lg border border-slate-800/80">
-                {archive.manifest.clinicalHistory || 'Aucun renseignement clinique spécifié dans ce .tpack.'}
-              </p>
-            </div>
-
-            {/* Révélation de la Réponse, Coupe Clé & Annotations (masqués par défaut) */}
-            <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !showDiagnosis;
-                  setShowDiagnosis(next);
-                  setShowAnnotations(next);
-                  if (next) {
-                    handleJumpToKeySlice(true);
-                  }
-                }}
-                className="w-full py-2 px-2.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
-              >
-                {showDiagnosis ? (
-                  <>
-                    <EyeOff className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Masquer réponse &amp; annotations</span>
-                  </>
-                ) : (
-                  <>
-                    <Eye className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Révéler réponse &amp; annotations</span>
-                  </>
-                )}
-              </button>
-
-              {showDiagnosis && (
-                <div className="space-y-2.5">
-                  <div className="p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-500/40 text-xs text-emerald-100 leading-snug whitespace-pre-line">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 mb-1">
-                      Diagnostic &amp; Réponse
-                    </div>
-                    {archive.manifest.diagnosis ||
-                      'Aucun diagnostic textuel enregistré dans ce fichier .tpack.'}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleJumpToKeySlice(true)}
-                    className="w-full py-1.5 px-2.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
-                  >
-                    <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Aller à la Coupe Clé (#{effectiveKeySliceIndex + 1})</span>
-                  </button>
-
-                  {annotatedSlicesList.length > 0 && (
-                    <div className="space-y-1 pt-1">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                        Annotations ({annotatedSlicesList.length})
-                      </div>
-                      {annotatedSlicesList.map((ann, idx) => (
-                        <button
-                          key={`${ann.seriesId}_${ann.sliceIndex}_${idx}`}
-                          type="button"
-                          onClick={() => {
-                            setActiveSeriesId(ann.seriesId);
-                            setSliceIndex(ann.sliceIndex);
-                            setShowAnnotations(true);
-                          }}
-                          className="w-full text-left px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 flex items-center justify-between gap-1 cursor-pointer"
-                        >
-                          <span className="truncate">{ann.label}</span>
-                          <span className="text-[10px] font-mono text-cyan-400 shrink-0">
-                            #{ann.sliceIndex + 1}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </aside>
-        )}
+        {btn(tool === 'zoom', 'zoom', 'Zoom', <Search />, 'wide')}
+        {btn(tool === 'pan', 'pan', 'Déplacer', <Move />, 'wide')}
+        <hr />
+        {btn(tool === 'line', 'line', 'Distance', <Ruler />, 'wide')}
+        {btn(tool === 'angle', 'angle', 'Angle', <Spline />, 'wide')}
+        {btn(tool === 'ellipse', 'ellipse', 'Zone', <Circle />, 'wide')}
+        {btn(tool === 'arrow', 'arrow', 'Flèche', <ArrowUpRight />, 'wide')}
+        {btn(tool === 'text', 'text', 'Texte', <Type />, 'wide')}
+        <button type="button" className={`tb narrow ${measuring ? 'on' : ''}`} aria-label="Mesures" onClick={openPop('measure')}><Ruler /></button>
+        <hr />
+        <button type="button" className="tb" title="Disposition" aria-label="Disposition" onClick={openPop('layout')}>{layout === '11' ? <Square /> : layout === '22' || layout === '23' ? <Grid2x2 /> : <Columns2 />}</button>
+        {btn(linked, 'link', linked ? 'Délier les séries' : 'Lier les séries', <Link2 />)}
+        {btn(cine !== null, 'cine', 'Ciné', cine !== null ? <Pause /> : <Play />)}
+        <hr />
+        {btn(false, 'reset', 'Réinitialiser', <RotateCcw />)}
+        <div className="grow" />
+        {series.length > 1 && btn(strip, 'strip', 'Séries', <PanelLeft />, 'wide')}
+        {btn(false, 'help', 'Raccourcis', <Keyboard />, 'wide')}
+        {!embedded && btn(teaching, 'teaching', 'Cas et réponse', <GraduationCap />, 'teach-btn')}
+        <button type="button" className="tb touch" aria-label="Plus d’outils" onClick={(e) => ctl.openMenu(active, e.clientX, e.clientY)}><MoreHorizontal /></button>
       </div>
 
-      {/* BARRE DE CHOIX DES SÉQUENCES (AU-DESSUS DE LA BARRE D'OUTILS) */}
-      {seriesList.length > 0 && (
-        <div className="w-full bg-[#090D16] border-t border-slate-800/80 px-2.5 py-1.5 flex items-center gap-1.5 z-20 shrink-0 overflow-x-auto">
-          {seriesList.map((s) => {
-            const isActive = activeSeriesId === s.id;
-            const cleanSeqName =
-              s.description.replace(/^S?\d+\s*[—\-:_]\s*/i, '').trim() || s.description;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => handleSelectSeries(s.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer shrink-0 ${
-                  isActive
-                    ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-sm'
-                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
-                }`}
-                title={`${cleanSeqName} (${s.sliceCount} coupes)`}
-              >
-                {cleanSeqName}
-              </button>
-            );
-          })}
+      {strip && series.length > 1 && (
+        <div className="strip">
+          {series.map((s) => (
+            <Thumb
+              key={s.id}
+              archive={archive}
+              series={s}
+              active={activeView.seriesId === s.id}
+              shown={views.some((v) => v.seriesId === s.id)}
+              onPick={() => showSeries(st.current.active, s.id)}
+            />
+          ))}
         </div>
       )}
 
-      {/* BARRE D'OUTILS INFÉRIEURE */}
-      <div
-        style={{
-          paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom, 0px))',
-        }}
-        className="w-full bg-[#0B101B] border-t border-slate-800/90 px-2.5 pt-2 flex items-center justify-between gap-2 z-20 shrink-0 overflow-x-auto"
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          {/* Switch Fenêtres (Os / Mou) s'il y a plusieurs fenêtres pré-calculées */}
-          {seriesManifest && seriesManifest.availableWindows.length > 1 && (
-            <div className="flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-800 shrink-0">
-              {seriesManifest.availableWindows.map((win) => {
-                const isActive = activeWindowKey === win.key;
-                const shortLabel =
-                  win.key === 'bone'
-                    ? 'Os'
-                    : win.key === 'soft'
-                    ? 'Mou'
-                    : win.label.split(' ')[0];
-                return (
-                  <button
-                    key={win.key}
-                    type="button"
-                    onClick={() => setActiveWindowKey(win.key)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
-                      isActive
-                        ? 'bg-cyan-500 text-slate-950'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {shortLabel}
-                  </button>
-                );
-              })}
+      <div className="grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0,1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0,1fr))` }} data-layout={maxed !== null ? '11' : layout}>
+        {views.map((v, i) => {
+          if (maxed !== null && maxed !== i) return null;
+          const role = v.mpr && v.mpr.role !== 'free' ? v.mpr.role : null;
+          const refs = views.flatMap((o, j) => {
+            if (j === i || !o) return [];
+            const r = o.mpr && o.mpr.role !== 'free' ? o.mpr.role : null;
+            if (r) return role ? [{ index: j, view: o, volume: volumeOf(o), color: MPR_COLORS[r], group: true }] : v.mpr || !refLines ? [] : [{ index: j, view: o, volume: volumeOf(o), color: MPR_COLORS[r], group: false }];
+            return refLines && !groupOn && j === active ? [{ index: j, view: o, volume: volumeOf(o), color: '#5BC0FF', group: false }] : [];
+          });
+          const vol = volumeOf(v);
+          const badge = linked && i !== active ? linkKind(activeView, v) : null;
+          return (
+            <Viewport
+              key={i}
+              index={i}
+              view={v}
+              refs={refs}
+              model={model}
+              volume={vol}
+              volumeProgress={progress[volKey(v)] ?? null}
+              active={i === active}
+              single={rows * cols === 1}
+              tool={tool}
+              overlay={overlay}
+              showGraphics={showGraphics}
+              showAnnotations={showAnnotations}
+              graphics={graphics}
+              selectedId={selected}
+              linkBadge={badge}
+              color={role ? MPR_COLORS[role] : null}
+              cineFps={cine === i ? fps : null}
+              onCineFps={(d) => setFps((f) => Math.max(2, Math.min(40, f + d * (f >= 16 ? 4 : 2))))}
+              onDropSeries={(k, id) => { ctl.activate(k); showSeries(k, id); }}
+              ctl={ctl}
+            />
+          );
+        })}
+      </div>
+
+      {teaching && !embedded && (
+        <TeachingPanel
+          archive={archive}
+          revealed={revealed}
+          keySlice={keySlice}
+          annotated={annotated}
+          onReveal={(v) => {
+            setRevealed(v);
+            setShowAnnotations(v);
+            if (v) goKeySlice();
+          }}
+          onKeySlice={goKeySlice}
+          onGoTo={(a) => {
+            showAt(a.seriesId, a.slice);
+            setShowAnnotations(true);
+          }}
+          onClose={() => setTeaching(false)}
+        />
+      )}
+
+      {pop && (
+        <Floating x={pop.x} y={pop.y} className="menu" onClose={() => setPop(null)}>
+          {pop.kind === 'presets' &&
+            presets.map((p, k) => (
+              <div className="preset" key={k}>
+                {item(`preset${k + 1}` as ActionId, p.label, null, activeView.windowKey === p.windowKey && sameWl(activeView.wl, p.wl))}
+                <button
+                  type="button"
+                  title={p.custom ? 'Rétablir le préréglage d’origine' : 'Enregistrer le réglage actuel ici'}
+                  aria-label={p.custom ? `Rétablir le préréglage ${k + 1}` : `Enregistrer dans le préréglage ${k + 1}`}
+                  onClick={() => {
+                    const s = model.manifest(activeView.seriesId);
+                    savePreset(archive, s, activeView.windowKey, k + 1, p.custom ? null : activeView.wl ?? domainOf(archive, s, activeView.windowKey).base);
+                    bump((n) => n + 1);
+                  }}
+                >
+                  {p.custom ? <Undo2 /> : <Save />}
+                </button>
+              </div>
+            ))}
+          {pop.kind === 'layout' && (
+            <div className="layouts">
+              {(Object.keys(LAYOUTS) as LayoutId[]).map((id) => (
+                <button key={id} type="button" className={layout === id ? 'on' : ''} title={tip(`${LAYOUTS[id][0]} × ${LAYOUTS[id][1]}`, `layout${id}` as ActionId)} aria-label={`${LAYOUTS[id][0]} × ${LAYOUTS[id][1]}`} onClick={() => { setPop(null); setLayout(id); }}>
+                  <i style={{ gridTemplateColumns: `repeat(${LAYOUTS[id][1]},1fr)`, gridTemplateRows: `repeat(${LAYOUTS[id][0]},1fr)` }}>
+                    {Array.from({ length: LAYOUTS[id][0] * LAYOUTS[id][1] }, (_, k) => <b key={k} />)}
+                  </i>
+                </button>
+              ))}
             </div>
           )}
-        </div>
+          {pop.kind === 'measure' && (
+            <>
+              {item('line', 'Distance', <Ruler />, tool === 'line')}
+              {item('angle', 'Angle', <Spline />, tool === 'angle')}
+              {item('ellipse', 'Zone', <Circle />, tool === 'ellipse')}
+              {item('arrow', 'Flèche', <ArrowUpRight />, tool === 'arrow')}
+              {item('text', 'Texte', <Type />, tool === 'text')}
+              {selected && item('delete', 'Supprimer', <Trash2 />)}
+            </>
+          )}
+        </Floating>
+      )}
 
-        {/* Outils regroupés à droite : Fenêtrage (Soleil), Fenêtre de base (Soleil + A), Annotations, Info Clinique (Logo seul) */}
-        <div className="flex items-center gap-2 shrink-0 ml-auto">
-          {/* Bouton Outil Fenêtrage (Soleil seul) */}
-          <button
-            type="button"
-            onClick={() =>
-              setWindowToolActive((prev) => {
-                const next = !prev;
-                if (next) setRulerActive(false);
-                return next;
-              })
+      {menu && (
+        <Floating x={menu.x} y={menu.y} className="menu ctx" onClose={() => setMenu(null)}>
+          <div className="icons">
+            {([
+              ['rotL', 'Rotation à gauche', <RotateCcw key="a" />],
+              ['rotR', 'Rotation à droite', <RotateCw key="b" />],
+              ['flipH', 'Miroir horizontal', <FlipHorizontal2 key="c" />],
+              ['flipV', 'Miroir vertical', <FlipVertical2 key="d" />],
+              ['invert', 'Inverser', <Contrast key="e" />],
+              ['fit', 'Ajuster', <Scaling key="f" />],
+              ['oneToOne', 'Pixels 1:1', <span key="g" className="one">1:1</span>],
+            ] as [ActionId, string, React.ReactNode][]).map(([id, text, icon]) => (
+              <button key={id} type="button" title={tip(text, id)} aria-label={text} data-act={id} onClick={() => { setMenu(null); run(id); }}>{icon}</button>
+            ))}
+          </div>
+          {item('mpr3', groupOn ? 'Quitter le MPR' : 'MPR 3 plans', groupOn ? <X /> : <Axis3d />, false, Boolean(why))}
+          {item('mprSwivel', activeView.mpr?.role === 'free' ? 'Quitter le MPR oblique' : groupOn ? 'Tourner les plans' : 'MPR oblique', <Rotate3d />, tool === 'swivel', Boolean(why))}
+          {activeView.mpr?.role === 'free' && (
+            <div className="planes">
+              {(['ax', 'cor', 'sag'] as Plane[]).map((p) => (
+                <button key={p} type="button" onClick={() => { setMenu(null); ctl.patch(active, { mpr: { ...activeView.mpr!, ...PLANE_AXES[p] } }); }}>{PLANE_LABEL[p]}</button>
+              ))}
+            </div>
+          )}
+          {why && <small>MPR indisponible · {why}</small>}
+          {item('mip', 'MIP', <Layers />, activeView.slab === 'mip')}
+          {activeView.slab !== 'none' && (
+            <div className="planes">
+              {([['mip', 'MIP'], ['minip', 'MinIP'], ['avg', 'Moyenne']] as [View['slab'], string][]).map(([m, l]) => (
+                <button key={m} type="button" className={activeView.slab === m ? 'on' : ''} onClick={() => { setMenu(null); if (activeView.slab !== m) setSlab(m); }}>{l}</button>
+              ))}
+            </div>
+          )}
+          <hr />
+          {views.length > 1 && item('refLines', 'Lignes de repère', <Crosshair />, refLines)}
+          {views.length > 1 && item('maximize', maxed === null ? 'Agrandir' : 'Réduire', <Maximize2 />)}
+          {item('calibrate', 'Étalonner', <Ruler />, tool === 'calibrate', Boolean(activeView.mpr))}
+          {graphics.length > 0 && item('graphics', showGraphics ? 'Masquer les tracés' : 'Afficher les tracés', <Eye />)}
+          {graphics.length > 0 && (
+            <button type="button" onClick={() => { setMenu(null); removeGraphics(true); }}><Trash2 /><span>Effacer les tracés</span></button>
+          )}
+          {item('keySlice', 'Coupe clé', <Focus />)}
+          {annotated.length > 0 && item('annotations', 'Annotations du cas', <ArrowUpRight />, showAnnotations)}
+          {item('overlay', 'Infos sur l’image', <Activity />, overlay)}
+          {'requestFullscreen' in document.documentElement && item('fullscreen', 'Plein écran', <Maximize />)}
+          <div className="only-touch">{item('undo', 'Annuler le tracé', <Undo2 />)}</div>
+          <div className="only-phone">
+            {item('reset', 'Réinitialiser', <RotateCcw />)}
+            {series.length > 1 && item('strip', 'Bandeau des séries', <PanelLeft />, strip)}
+          </div>
+        </Floating>
+      )}
+
+      {ask && (
+        <AskBox
+          kind={ask.kind}
+          x={ask.x}
+          y={ask.y}
+          onDone={(value) => {
+            const g = ask.graphic;
+            setAsk(null);
+            setTool('pointer');
+            if (ask.kind === 'text') {
+              if (value) ctl.commitGraphics([...st.current.graphics, { ...g, text: value }], true);
+              return;
             }
-            className={`w-10 h-10 rounded-xl flex items-center justify-center border transition cursor-pointer shrink-0 ${
-              windowToolActive
-                ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 shadow-lg shadow-cyan-500/15'
-                : 'bg-slate-900 border-slate-800 text-cyan-400 hover:bg-slate-800 hover:text-cyan-300'
-            }`}
-            title="Activer le Fenêtrage (ou clic molette maintenu sur l'image)"
-            aria-label="Fenêtrage"
-          >
-            <SunMedium className="w-5 h-5" />
-          </button>
-
-          {/* Bouton Remettre la Fenêtre de base (Soleil + A) */}
-          <button
-            type="button"
-            onClick={() => {
-              setContrast(1.0);
-              setBrightness(1.0);
-              setWindowToolActive(false);
-            }}
-            className={`h-10 px-2.5 rounded-xl flex items-center justify-center gap-0.5 border transition cursor-pointer shrink-0 ${
-              contrast === 1 && brightness === 1
-                ? 'bg-slate-900 border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-cyan-300'
-                : 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25'
-            }`}
-            title="Remettre le fenêtrage de base (Auto)"
-            aria-label="Fenêtrage de base Auto"
-          >
-            <SunMedium className="w-4 h-4 text-cyan-400" />
-            <span className="text-[11px] font-extrabold font-mono leading-none">A</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsPedagogicalPanelOpen((prev) => !prev)}
-            className={`w-10 h-10 rounded-xl border flex items-center justify-center transition cursor-pointer shrink-0 ${
-              isPedagogicalPanelOpen
-                ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200 shadow-lg shadow-emerald-500/15'
-                : 'bg-slate-900 border-slate-700 text-emerald-400 hover:bg-slate-800 hover:border-emerald-500/50 hover:text-emerald-300'
-            }`}
-            title="Afficher / Masquer l'information clinique et le diagnostic"
-            aria-label="Info Clinique"
-          >
-            <GraduationCap className="w-5 h-5" />
-          </button>
-        </div>
-      </div>
+            const mm = value ? parseFloat(value.replace(',', '.')) : NaN;
+            const v = st.current.views[st.current.active];
+            // La ligne d'étalonnage reste affichée comme preuve de la longueur saisie.
+            if (mm > 0 && !v.mpr && graphicKey(v) === g.key) {
+              const p = shownPlane(model, v, null);
+              const px = distance({ ...p, px: 1, py: p.py / p.px }, g.pts[0], g.pts[1]);
+              model.setManual(v.seriesId, mm / px);
+              setViews([...st.current.views]);
+              bump((n) => n + 1);
+            } else ctl.commitGraphics(st.current.graphics.filter((x) => x.id !== g.id), false);
+          }}
+        />
+      )}
+      {help && <HelpPanel bindings={bindings} onChange={changeBindings} onClose={() => setHelp(false)} />}
+      {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
 };
 
-function drawViewerAnnotation(
-  ctx: CanvasRenderingContext2D,
-  ann: AnnotationItem,
-  imgWidth: number,
-  imgHeight: number,
-  scale: number,
-  offsetX: number,
-  offsetY: number,
-  dpr: number
-) {
-  if (ann.points.length === 0) return;
-
-  const toScreen = (pt: [number, number]): [number, number] => [
-    offsetX + pt[0] * imgWidth * scale,
-    offsetY + pt[1] * imgHeight * scale,
-  ];
-
-  ctx.save();
-  ctx.strokeStyle = '#22D3EE';
-  ctx.fillStyle = '#22D3EE';
-  ctx.lineWidth = 2.2 * dpr;
-
-  const [x1, y1] = toScreen(ann.points[0]);
-  let labelAnchorX = x1;
-  let labelAnchorY = y1;
-  let circleRadius = 0;
-
-  if (ann.type === 'arrow' && ann.points.length >= 2) {
-    const [x2, y2] = toScreen(ann.points[1]);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-
-    const angle = Math.atan2(y2 - y1, x2 - x1);
-    const headLen = 11 * dpr;
-    ctx.beginPath();
-    ctx.moveTo(x2, y2);
-    ctx.lineTo(
-      x2 - headLen * Math.cos(angle - Math.PI / 6),
-      y2 - headLen * Math.sin(angle - Math.PI / 6)
-    );
-    ctx.lineTo(
-      x2 - headLen * Math.cos(angle + Math.PI / 6),
-      y2 - headLen * Math.sin(angle + Math.PI / 6)
-    );
-    ctx.closePath();
-    ctx.fill();
-  } else if (ann.type === 'circle' && ann.points.length >= 2) {
-    const [x2, y2] = toScreen(ann.points[1]);
-    // Le point de début (x1, y1) est sur le côté du cercle, et (x2, y2) est le bord opposé
-    const cx = (x1 + x2) / 2;
-    const cy = (y1 + y2) / 2;
-    circleRadius = Math.hypot(x2 - x1, y2 - y1) / 2;
-    ctx.setLineDash([6 * dpr, 4 * dpr]);
-    ctx.beginPath();
-    ctx.arc(cx, cy, circleRadius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    labelAnchorX = cx;
-    labelAnchorY = cy - circleRadius;
-  }
-
-  if (ann.label) {
-    ctx.font = `600 ${Math.round(11 * dpr)}px Inter, system-ui, sans-serif`;
-    const metrics = ctx.measureText(ann.label);
-    const padX = 6 * dpr;
-    const boxH = 19 * dpr;
-    const boxW = metrics.width + padX * 2;
-    const bx = Math.max(
-      4 * dpr,
-      Math.min(ctx.canvas.width - boxW - 4 * dpr, labelAnchorX - boxW / 2)
-    );
-    let by = labelAnchorY - boxH - 6 * dpr;
-    if (ann.type === 'circle' && by < 4 * dpr) {
-      by = Math.min(ctx.canvas.height - boxH - 4 * dpr, labelAnchorY + circleRadius * 2 + 6 * dpr);
-    } else {
-      by = Math.max(4 * dpr, by);
-    }
-
-    ctx.fillStyle = 'rgba(9, 13, 22, 0.9)';
-    ctx.fillRect(bx, by, boxW, boxH);
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.7)';
-    ctx.lineWidth = 1.2 * dpr;
-    ctx.strokeRect(bx, by, boxW, boxH);
-
-    ctx.fillStyle = '#67E8F9';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(ann.label, bx + padX, by + boxH / 2);
-  }
-
-  ctx.restore();
-}
-
-function drawMeasurementLine(
-  ctx: CanvasRenderingContext2D,
-  m: MeasurementLine,
-  scale: number,
-  offsetX: number,
-  offsetY: number,
-  dpr: number,
-  computeDistanceMm: (x1: number, y1: number, x2: number, y2: number) => number
-) {
-  const sx1 = offsetX + m.x1 * scale;
-  const sy1 = offsetY + m.y1 * scale;
-  const sx2 = offsetX + m.x2 * scale;
-  const sy2 = offsetY + m.y2 * scale;
-
-  const distMm = computeDistanceMm(m.x1, m.y1, m.x2, m.y2);
-
-  ctx.save();
-  ctx.strokeStyle = '#FBBF24';
-  ctx.fillStyle = '#FBBF24';
-  ctx.lineWidth = 2.2 * dpr;
-
-  ctx.beginPath();
-  ctx.moveTo(sx1, sy1);
-  ctx.lineTo(sx2, sy2);
-  ctx.stroke();
-
-  const handleRadius = 6 * dpr;
-  for (const [px, py] of [
-    [sx1, sy1],
-    [sx2, sy2],
-  ]) {
-    ctx.beginPath();
-    ctx.arc(px, py, handleRadius, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(9, 13, 22, 0.85)';
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  const midX = (sx1 + sx2) / 2;
-  const midY = (sy1 + sy2) / 2;
-  const label = `${distMm.toFixed(1)} mm`;
-
-  ctx.font = `700 ${Math.round(12 * dpr)}px JetBrains Mono, monospace`;
-  const textW = ctx.measureText(label).width;
-  const padX = 6 * dpr;
-  const boxW = textW + padX * 2;
-  const boxH = 20 * dpr;
-  const bx = midX - boxW / 2;
-  const by = midY - boxH - 8 * dpr;
-
-  ctx.fillStyle = 'rgba(9, 13, 22, 0.92)';
-  ctx.fillRect(bx, by, boxW, boxH);
-  ctx.strokeStyle = '#FBBF24';
-  ctx.lineWidth = 1.2 * dpr;
-  ctx.strokeRect(bx, by, boxW, boxH);
-
-  ctx.fillStyle = '#FDE68A';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, bx + padX, by + boxH / 2);
-
-  ctx.restore();
-}
+const sameWl = (a: View['wl'], b: View['wl']) =>
+  a === b || (a !== null && b !== null && Math.abs(a.c - b.c) < 0.01 && Math.abs(a.w - b.w) < 0.01);

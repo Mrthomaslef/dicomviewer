@@ -23,6 +23,10 @@ export interface ParsedDicomSlice {
   rows: number;
   columns: number;
   pixelSpacing: [number, number];
+  spacingSource: 'PixelSpacing' | 'ImagerPixelSpacing' | 'none';
+  /** UID d'origine : sert à regrouper les séries, jamais écrit dans un .tpack. */
+  frameOfReferenceUID?: string;
+  rescaleType?: string;
   sliceThickness: number;
   imagePositionPatient?: [number, number, number];
   imageOrientationPatient?: [number, number, number, number, number, number];
@@ -312,13 +316,18 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
     const imageType = (dataSet.string('x00080008') || '').trim();
     const modality = normalizeModality(dataSet.string('x00080060'));
 
-    const psRaw = parseNumberList(
-      findDicomString(dataSet, 'x00280030') || findDicomString(dataSet, 'x00181164')
-    );
+    const patientSpacing = findDicomString(dataSet, 'x00280030');
+    const psRaw = parseNumberList(patientSpacing || findDicomString(dataSet, 'x00181164'));
     const pixelSpacing: [number, number] =
       psRaw.length >= 2 && psRaw[0] > 0 && psRaw[1] > 0
         ? [psRaw[0], psRaw[1]]
         : [1.0, 1.0];
+    const spacingSource: ParsedDicomSlice['spacingSource'] =
+      psRaw.length < 2 || !(psRaw[0] > 0) || !(psRaw[1] > 0)
+        ? 'none'
+        : patientSpacing
+        ? 'PixelSpacing'
+        : 'ImagerPixelSpacing';
 
     const sliceThicknessStr = findDicomString(dataSet, 'x00180050');
     const sliceThickness = sliceThicknessStr ? parseFloat(sliceThicknessStr.replace(',', '.')) || 1.0 : 1.0;
@@ -465,6 +474,9 @@ export async function parseDicomFile(file: File): Promise<ParsedDicomSlice | nul
       rows,
       columns,
       pixelSpacing,
+      spacingSource,
+      frameOfReferenceUID: (dataSet.string('x00200052') || '').trim() || undefined,
+      rescaleType: (dataSet.string('x00281054') || '').trim() || undefined,
       sliceThickness,
       imagePositionPatient,
       imageOrientationPatient,

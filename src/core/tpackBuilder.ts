@@ -1,4 +1,4 @@
-import { zipSync, strToU8 } from 'fflate';
+import { zipSync, strToU8, deflateSync } from 'fflate';
 import {
   AnnotationItem,
   BurnedInMaskRect,
@@ -6,7 +6,7 @@ import {
   SeriesManifest,
   WindowPresetConfig,
 } from '../types/manifest';
-import { ParsedDicomSeries } from './dicomReader';
+import { ParsedDicomSeries, ParsedDicomSlice } from './dicomReader';
 import type { WorkerEncodeRequest, WorkerEncodeResponse } from './webpEncoder.worker';
 
 export interface StudioSeriesBuildOptions {
@@ -18,6 +18,8 @@ export interface StudioSeriesBuildOptions {
   step: 1 | 2 | 3 | 4;
   capMatrix512: boolean;
   doublePackCt: boolean;
+  /** Conserve les pixels d'origine : fenêtrage libre et densités (UH). */
+  fullDepth: boolean;
   customWindowCenter: number;
   customWindowWidth: number;
   masks: BurnedInMaskRect[];
@@ -108,6 +110,74 @@ export function computeTargetGeometry(
     height: newHeight,
     pixelSpacing: [newRowSpacing, newColSpacing],
   };
+}
+
+/** Réduction par moyenne de surface, pour que les UH restent justes après redimensionnement. */
+function resample(src: Float32Array, w: number, h: number, W: number, H: number): Float32Array {
+  if (w === W && h === H) return src;
+  const out = new Float32Array(W * H);
+  const fx = w / W;
+  const fy = h / H;
+  for (let y = 0; y < H; y++) {
+    const y0 = y * fy;
+    const y1 = Math.min(h, y0 + fy);
+    for (let x = 0; x < W; x++) {
+      const x0 = x * fx;
+      const x1 = Math.min(w, x0 + fx);
+      let sum = 0;
+      let area = 0;
+      for (let j = Math.floor(y0); j < y1; j++) {
+        const wy = Math.min(y1, j + 1) - Math.max(y0, j);
+        for (let i = Math.floor(x0); i < x1; i++) {
+          const k = wy * (Math.min(x1, i + 1) - Math.max(x0, i));
+          sum += src[j * w + i] * k;
+          area += k;
+        }
+      }
+      out[y * W + x] = sum / area;
+    }
+  }
+  return out;
+}
+
+/** Encode en deltas horizontaux, octets bas puis hauts, compressés. Inverse de decodeI16Delta. */
+export function encodeI16Delta(px: Int16Array, width: number, height: number): Uint8Array {
+  const n = width * height;
+  const b = new Uint8Array(n * 2);
+  for (let y = 0; y < height; y++) {
+    let prev = y > 0 ? px[(y - 1) * width] : 0;
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const d = px[i] - prev;
+      b[i] = d & 255;
+      b[n + i] = (d >> 8) & 255;
+      prev = px[i];
+    }
+  }
+  return deflateSync(b, { level: 6 });
+}
+
+/** Échelle Int16 sans perte pour des entiers (UH, signal), sinon la plus fine possible. */
+function int16Scale(slices: ParsedDicomSlice[]): { slope: number; intercept: number } {
+  const min = Math.min(...slices.map((x) => x.minVal));
+  const max = Math.max(...slices.map((x) => x.maxVal));
+  const whole = slices.every((x) => Number.isInteger(x.rescaleSlope) && Number.isInteger(x.rescaleIntercept));
+  if (whole && min >= -32768 && max <= 32767) return { slope: 1, intercept: 0 };
+  const slope = Math.max(1e-9, (max - min) / 65000);
+  return { slope, intercept: min + 32500 * slope };
+}
+
+/** Position, orientation et repère communs. Refuse les séries dont l'orientation varie (radiaires). */
+function seriesGeometry(slices: ParsedDicomSlice[]) {
+  const o = slices[0].imageOrientationPatient;
+  if (!o) return null;
+  const ok = slices.every(
+    (x) =>
+      x.imagePositionPatient &&
+      x.imageOrientationPatient &&
+      x.imageOrientationPatient.every((v, i) => Math.abs(v - o[i]) < 0.002)
+  );
+  return ok ? o : null;
 }
 
 /**
@@ -211,6 +281,9 @@ class WebPEncoderBridge {
         };
         this.worker.onerror = () => {
           this.workerFailed = true;
+          // Sans rejet, les coupes en attente bloqueraient l'export indéfiniment.
+          this.pending.forEach((x) => x.reject(new Error('Worker WebP indisponible')));
+          this.pending.clear();
         };
       } catch {
         this.workerFailed = true;
@@ -318,6 +391,7 @@ export function estimateTPackSizeBytes(options: StudioSeriesBuildOptions[]): {
     // En WebP q=0.85 8-bit médical, une coupe 512x512 pèse en moyenne ~14 à 22 Ko (~0.065 octet/pixel)
     const bytesPerFrame = Math.round(geom.width * geom.height * 0.068);
     estimatedTpackBytes += frames * bytesPerFrame;
+    if (opt.fullDepth) estimatedTpackBytes += count * Math.round(geom.width * geom.height * 0.8);
   }
 
   const reductionPercentage =
@@ -343,6 +417,7 @@ export async function buildTPackArchive(
 ): Promise<Uint8Array> {
   const zipFiles: Record<string, Uint8Array> = {};
   const seriesManifests: SeriesManifest[] = [];
+  const spaces: string[] = [];
   const encoder = new WebPEncoderBridge();
 
   const { totalEncodedFrames } = estimateTPackSizeBytes(config.seriesOptions);
@@ -391,7 +466,20 @@ export async function buildTPackArchive(
         key: w.key,
         label: w.label,
         folderPath: `series/${opt.seriesId}/${w.key}`,
+        windowCenter: w.windowCenter,
+        windowWidth: w.windowWidth,
       }));
+
+      const chosen = selectedIndices.map((i) => series.slices[i]);
+      const orientation = seriesGeometry(chosen);
+      const { spacingSource, frameOfReferenceUID } = chosen[0];
+      // Sans repère DICOM, la série reçoit un numéro propre : on ne prétend pas qu'elle est alignée.
+      const spaceId = frameOfReferenceUID || `seul:${opt.seriesId}`;
+      if (orientation && !spaces.includes(spaceId)) spaces.push(spaceId);
+      const kx = series.width / geom.width;
+      const ky = series.height / geom.height;
+      const scale = opt.fullDepth ? int16Scale(chosen) : null;
+      const hdFolder = `series/${opt.seriesId}/hd`;
 
       const slicesManifest: SeriesManifest['slices'] = [];
 
@@ -421,10 +509,45 @@ export async function buildTPackArchive(
           }
         }
 
+        if (scale) {
+          const px = resample(dicomSlice.physicalPixels, series.width, series.height, geom.width, geom.height);
+          const out = new Int16Array(px.length);
+          for (let i = 0; i < px.length; i++) {
+            out[i] = Math.max(-32768, Math.min(32767, Math.round((px[i] - scale.intercept) / scale.slope)));
+          }
+          // Les zones masquées (données patient incrustées) sont détruites ici aussi.
+          const blank = Math.max(-32768, Math.round((dicomSlice.minVal - scale.intercept) / scale.slope));
+          for (const m of opt.masks) {
+            const x0 = Math.max(0, Math.floor(m.x * geom.width));
+            const x1 = Math.min(geom.width, Math.ceil((m.x + m.width) * geom.width));
+            const y1 = Math.min(geom.height, Math.ceil((m.y + m.height) * geom.height));
+            for (let y = Math.max(0, Math.floor(m.y * geom.height)); y < y1; y++) {
+              out.fill(blank, y * geom.width + x0, y * geom.width + x1);
+            }
+          }
+          zipFiles[`${hdFolder}/${String(outIdx).padStart(3, '0')}.bin`] = encodeI16Delta(out, geom.width, geom.height);
+        }
+
+        // Le centre du premier pixel se décale quand la matrice est réduite.
+        const ipp = dicomSlice.imagePositionPatient;
+        const position =
+          orientation && ipp
+            ? ([0, 1, 2].map((a) =>
+                Number(
+                  (
+                    ipp[a] +
+                    orientation[a] * ((kx - 1) / 2) * series.pixelSpacing[1] +
+                    orientation[a + 3] * ((ky - 1) / 2) * series.pixelSpacing[0]
+                  ).toFixed(3)
+                )
+              ) as [number, number, number])
+            : undefined;
+
         const sliceAnnotations = opt.annotationsByOriginalSlice[origIdx];
         slicesManifest.push({
           index: outIdx,
           zPosition: Number(dicomSlice.zProjection.toFixed(2)),
+          ...(position ? { position } : {}),
           ...(sliceAnnotations && sliceAnnotations.length > 0
             ? { annotations: sliceAnnotations }
             : {}),
@@ -438,7 +561,22 @@ export async function buildTPackArchive(
         width: geom.width,
         height: geom.height,
         sliceCount: selectedIndices.length,
-        pixelSpacing: geom.pixelSpacing,
+        ...(spacingSource === 'none' ? {} : { pixelSpacing: geom.pixelSpacing }),
+        spacingSource,
+        ...(orientation ? { orientation, frameOfReference: spaces.indexOf(spaceId) } : {}),
+        ...(scale
+          ? {
+              hd: {
+                folderPath: hdFolder,
+                encoding: 'i16-delta-deflate' as const,
+                ...scale,
+                unit:
+                  series.modality === 'CT' && (!chosen[0].rescaleType || chosen[0].rescaleType === 'HU')
+                    ? ('HU' as const)
+                    : ('signal' as const),
+              },
+            }
+          : {}),
         effectiveSliceThickness,
         availableWindows,
         slices: slicesManifest,
@@ -449,7 +587,7 @@ export async function buildTPackArchive(
   }
 
   const manifest: PedagogicalManifest = {
-    formatVersion: '1.0',
+    formatVersion: '1.1',
     caseId: config.caseId,
     title: config.title,
     modality: config.modality,

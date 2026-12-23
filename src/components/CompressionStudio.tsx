@@ -171,6 +171,7 @@ export const CompressionStudio: React.FC<CompressionStudioProps> = ({
         step: 1,
         capMatrix512: true,
         doublePackCt: s.modality === 'CT',
+        fullDepth: s.modality === 'CT',
         customWindowCenter: s.defaultWindowCenter,
         customWindowWidth: s.defaultWindowWidth,
         masks: [],
@@ -1142,6 +1143,20 @@ export const CompressionStudio: React.FC<CompressionStudioProps> = ({
               </div>
             </div>
 
+            {/* Pixels d'origine : fenêtrage libre et densités dans le lecteur */}
+            <label className="flex items-center justify-between pt-2 border-t border-slate-800/80 cursor-pointer">
+              <span className="text-xs text-slate-200">
+                Fenêtrage libre{activeSeries.modality === 'CT' ? ' et densités UH' : ''}
+                <span className="block text-[11px] text-slate-400">Fichier plus lourd</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={activeOptions.fullDepth}
+                onChange={(e) => updateActiveOption((prev) => ({ ...prev, fullDepth: e.target.checked }))}
+                className="accent-cyan-400 w-4 h-4"
+              />
+            </label>
+
             {/* Stratégie Multi-Fenêtres (Double Pack TDM vs Fenêtre personnalisée) */}
             <div className="pt-2 border-t border-slate-800/80 space-y-2">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-cyan-400">
@@ -1484,7 +1499,7 @@ export const CompressionStudio: React.FC<CompressionStudioProps> = ({
             <div className="flex items-start gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Zéro fuite PHI :</strong> seuls les pixels 8 bits WebP et la whitelist{' '}
+                <strong>Zéro fuite PHI :</strong> seuls les pixels et la whitelist{' '}
                 <code>manifest.json</code> sont écrits dans l&apos;archive.
               </span>
             </div>

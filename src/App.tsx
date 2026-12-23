@@ -191,11 +191,12 @@ export const App: React.FC = () => {
           <TPackViewer
             archive={loadedArchive}
             onLoadNewArchive={handleLoadNewArchive}
+            embedded={window.parent !== window}
           />
         ) : (
           <div className="h-full w-full flex flex-col items-center justify-center gap-2 bg-[#090D16] p-6 text-center">
             <div className="text-xs text-slate-400">
-              {isLoading ? 'Décodage du fichier .tpack en cours...' : 'En attente d’un fichier .tpack...'}
+              {errorMsg ?? (isLoading ? 'Ouverture…' : 'En attente d’un fichier .tpack')}
             </div>
           </div>
         )}
