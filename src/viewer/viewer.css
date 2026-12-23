@@ -198,6 +198,7 @@
   .ws .float { max-width: 280px; }
 }
 @media (max-width: 1000px) and (min-width: 761px) {
+  .ws .tb { width: 35px; }
   .ws .bar hr { margin: 0 2px; }
 }
 

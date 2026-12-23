@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, ArrowUpRight, ChevronDown, Circle, Columns2, Contrast, Crosshair, Eye, FlipHorizontal2, FlipVertical2,
+  Activity, ArrowUpRight, ChevronDown, Circle, Columns2, Columns3, Contrast, Crosshair, Eye, FlipHorizontal2, FlipVertical2,
   Focus, GraduationCap, Grid2x2, Keyboard, Layers, Link2, Maximize, Maximize2, MoreHorizontal, MousePointer2, Move,
   Pause, PanelLeft, Play, Rotate3d, RotateCcw, RotateCw, Ruler, Save, Scaling, Search, Spline, Square, Trash2, Type,
   Undo2, Axis3d, X,
 } from 'lucide-react';
 import { LoadedTPackArchive, loadTPackFromFile } from '../core/tpackLoader';
+import { SeriesManifest } from '../types/manifest';
 import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
 import { Graphic, MprState, PackModel, Tool, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
 import { Volume, buildVolume } from '../viewer/volume';
@@ -46,6 +47,21 @@ interface Desk {
 const BASE = 0;
 const TAB_NAME: Record<Tab['kind'], string> = { base: 'Visualisation', mpr3: 'MPR', oblique: 'MPR oblique', mip: 'MIP' };
 
+/**
+ * Premier affichage. Une IRM s'ouvre sur ses acquisitions côte à côte, au milieu de chaque pile ;
+ * les autres examens, et tous sur téléphone, sur une seule image.
+ */
+function opening(series: SeriesManifest[]): { layout: GridId; views: View[] } {
+  const mri = series.filter((s) => s.modality === 'MR');
+  const shown = mri.filter((s) => s.sliceCount > 3).slice(0, 4);
+  const phone = Math.min(window.innerWidth, window.innerHeight) < 600;
+  if (phone || mri.length * 2 <= series.length || shown.length < 2) return { layout: '11', views: [newView(series[0])] };
+  return {
+    layout: shown.length === 2 ? '12' : shown.length === 3 ? '13' : '22',
+    views: shown.map((s) => ({ ...newView(s), slice: Math.floor(s.sliceCount / 2) })),
+  };
+}
+
 let nextId = 1;
 const ids = new WeakMap<LoadedTPackArchive, number>();
 const idOf = (a: LoadedTPackArchive) => {
@@ -61,8 +77,9 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
   const { series } = model;
   const root = useRef<HTMLDivElement>(null);
 
-  const [layout, setLayoutState] = useState<LayoutId>('11');
-  const [views, setViewsState] = useState<View[]>(() => [newView(series[0])]);
+  const [first] = useState(() => opening(series));
+  const [layout, setLayoutState] = useState<LayoutId>(first.layout);
+  const [views, setViewsState] = useState<View[]>(first.views);
   const [active, setActive] = useState(0);
   const [maxed, setMaxed] = useState<number | null>(null);
   const [tool, setTool] = useState<Tool>('pointer');
@@ -631,6 +648,10 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
   const showAt = useCallback(
     (seriesId: string, slice: number, windowKey?: string) => {
       goTab(BASE);
+      // Série déjà affichée : on l'utilise là où elle est.
+      const there = st.current.views.findIndex((v) => v.seriesId === seriesId && !v.mpr);
+      if (there >= 0) ctl.activate(there);
+      if (st.current.maxed !== null) setMaxed(st.current.active);
       const i = st.current.active;
       const s = model.manifest(seriesId);
       const cur = st.current.views[i];
@@ -731,7 +752,16 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       const v = st.current.views[i];
       const count = model.manifest(v.seriesId).sliceCount;
       const order = series.map((s) => s.id);
-      const step = (d: number) => showSeries(i, order[(order.indexOf(v.seriesId) + d + order.length) % order.length]);
+      const step = (d: number) => {
+        // Dans un onglet de reconstruction, saute les séries qui ne s'y prêtent pas.
+        const kind = kindNow();
+        const fits = (s: string) =>
+          kind === 'base' || (kind === 'mip' ? model.manifest(s).sliceCount > 2 : !model.whyNoVolume(s));
+        let k = order.indexOf(v.seriesId);
+        do k = (k + d + order.length) % order.length;
+        while (!fits(order[k]) && order[k] !== v.seriesId);
+        if (order[k] !== v.seriesId) showSeries(i, order[k]);
+      };
       const moveHistory = (from: 'undo' | 'redo', to: 'undo' | 'redo') => {
         const h = history.current;
         let g = h[from].pop();
@@ -975,7 +1005,11 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         {btn(tool === 'text', 'text', 'Texte', <Type />, 'wide')}
         <button type="button" className={`tb narrow ${measuring ? 'on' : ''}`} aria-label="Mesures" onClick={openPop('measure')}><Ruler /></button>
         <hr />
-        <button type="button" className="tb" title="Disposition" aria-label="Disposition" onClick={openPop('layout')}>{layout === '11' ? <Square /> : layout === '22' || layout === '23' || layout === 'mpr' ? <Grid2x2 /> : <Columns2 />}</button>
+        {btn(layout === '11', 'layout11', '1 image', <Square />, 'wide')}
+        {btn(layout === '12', 'layout12', '2 images', <Columns2 />, 'wide')}
+        {btn(layout === '13', 'layout13', '3 images', <Columns3 />, 'wide')}
+        {btn(layout === '22', 'layout22', '4 images', <Grid2x2 />, 'wide')}
+        <button type="button" className="tb narrow" title="Disposition" aria-label="Disposition" onClick={openPop('layout')}>{layout === '11' ? <Square /> : layout === '22' || layout === '23' || layout === 'mpr' ? <Grid2x2 /> : <Columns2 />}</button>
         {btn(linked, 'link', linked ? 'Délier les séries' : 'Lier les séries', <Link2 />)}
         {btn(cine !== null, 'cine', 'Ciné', cine !== null ? <Pause /> : <Play />)}
         <hr />

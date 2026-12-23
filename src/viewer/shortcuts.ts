@@ -58,7 +58,7 @@ export const ACTIONS: ActionDef[] = [
   { id: 'layout13', group: 'Comparaison', label: '3 images', keys: ['Alt+3'] },
   { id: 'layout22', group: 'Comparaison', label: '4 images', keys: ['Alt+4'] },
   { id: 'layout23', group: 'Comparaison', label: '6 images', keys: ['Alt+6'] },
-  { id: 'nextView', group: 'Comparaison', label: 'Fenêtre suivante', keys: ['Tab'] },
+  { id: 'nextView', group: 'Comparaison', label: 'Fenêtre suivante', keys: ['X'] },
   { id: 'maximize', group: 'Comparaison', label: 'Agrandir la fenêtre', keys: ['Enter', 'Ctrl+E'], vue: 'Ctrl+E' },
 
   { id: 'next', group: 'Défilement', label: 'Coupe suivante', keys: ['ArrowDown'] },
@@ -67,8 +67,8 @@ export const ACTIONS: ActionDef[] = [
   { id: 'prev10', group: 'Défilement', label: '−10 coupes', keys: ['PageUp'] },
   { id: 'first', group: 'Défilement', label: 'Première coupe', keys: ['Home'] },
   { id: 'last', group: 'Défilement', label: 'Dernière coupe', keys: ['End'] },
-  { id: 'nextSeries', group: 'Défilement', label: 'Série suivante', keys: ['ArrowRight'] },
-  { id: 'prevSeries', group: 'Défilement', label: 'Série précédente', keys: ['ArrowLeft'] },
+  { id: 'nextSeries', group: 'Défilement', label: 'Série suivante', keys: ['Tab', 'ArrowRight'] },
+  { id: 'prevSeries', group: 'Défilement', label: 'Série précédente', keys: ['Shift+Tab', 'ArrowLeft'] },
   { id: 'cine', group: 'Défilement', label: 'Ciné', keys: ['Shift+C', 'Ctrl+ArrowUp'], vue: 'Ctrl+ArrowUp' },
   { id: 'keySlice', group: 'Défilement', label: 'Coupe clé', keys: ['K'] },
 
@@ -94,7 +94,7 @@ export const ACTIONS: ActionDef[] = [
 export type Bindings = Record<ActionId, string[]>;
 const STORE = 'tpack_shortcuts_v1';
 /** Réglages d'origine de la première version, remplacés depuis. */
-const FORMER: Partial<Record<ActionId, string>> = { angle: 'A', strip: 'S', cine: 'C,Ctrl+ArrowUp' };
+const FORMER: Partial<Record<ActionId, string>> = { angle: 'A', strip: 'S', cine: 'C,Ctrl+ArrowUp', nextView: 'Tab', nextSeries: 'ArrowRight', prevSeries: 'ArrowLeft' };
 
 export const defaultBindings = (): Bindings =>
   Object.fromEntries(ACTIONS.map((a) => [a.id, [...a.keys]])) as Bindings;
@@ -108,9 +108,9 @@ export function loadBindings(): Bindings {
       // Une touche jamais personnalisée suit le nouveau réglage d'origine.
       if (Array.isArray(mine) && mine.join() !== FORMER[a.id]) out[a.id] = mine;
     }
-    // A, S, C enregistrées avant l'arrivée des plans : une touche ne sert qu'une fois.
-    for (const id of ['planeAx', 'planeSag', 'planeCor'] as ActionId[]) {
-      if (saved[id]) continue;
+    // Touches réattribuées depuis l'enregistrement des réglages : une touche ne sert qu'une fois.
+    for (const id of ['planeAx', 'planeSag', 'planeCor', 'nextSeries', 'prevSeries'] as ActionId[]) {
+      if (saved[id] && saved[id]!.join() !== FORMER[id]) continue;
       for (const a of ACTIONS) if (a.id !== id) out[a.id] = out[a.id].filter((c) => !out[id].includes(c));
     }
   } catch {
