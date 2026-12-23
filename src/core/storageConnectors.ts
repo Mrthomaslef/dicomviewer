@@ -1,5 +1,4 @@
-import { loadTPackFromBuffer } from './tpackLoader';
-import { saveCaseToIndexedDB, StoredPedagogicalCase } from './caseLibraryDb';
+import { importTPack, StoredPedagogicalCase } from './caseLibraryDb';
 
 const HANDLE_DB_NAME = 'tpack_pacs_folder_handles_db';
 const HANDLE_STORE = 'handles';
@@ -66,31 +65,24 @@ export async function getSavedDirectoryHandle(): Promise<FileSystemDirectoryHand
   }
 }
 
-async function scanDirectoryRecursively(
-  dirHandle: FileSystemDirectoryHandle,
-  maxDepth: number = 3
-): Promise<File[]> {
-  const files: File[] = [];
-  if (maxDepth < 0) return files;
-
+/** Fichiers .tpack d'un dossier. `folder` : premier sous-dossier, repris tel quel dans la bibliothèque. */
+async function scanDirectory(
+  dir: FileSystemDirectoryHandle,
+  depth: number,
+  folder?: string
+): Promise<{ file: File; folder?: string }[]> {
+  const found: { file: File; folder?: string }[] = [];
   // @ts-expect-error values() est standard sur FileSystemDirectoryHandle
-  for await (const entry of dirHandle.values()) {
+  for await (const entry of dir.values()) {
     if (entry.kind === 'file') {
-      const name: string = entry.name || '';
-      if (name.toLowerCase().endsWith('.tpack') && !name.startsWith('._')) {
-        const fileHandle = entry as FileSystemFileHandle;
-        const file = await fileHandle.getFile();
-        files.push(file);
+      if (/\.tpack$/i.test(entry.name) && !entry.name.startsWith('._')) {
+        found.push({ file: await (entry as FileSystemFileHandle).getFile(), folder });
       }
-    } else if (entry.kind === 'directory' && !entry.name.startsWith('.')) {
-      const subFiles = await scanDirectoryRecursively(
-        entry as FileSystemDirectoryHandle,
-        maxDepth - 1
-      );
-      files.push(...subFiles);
+    } else if (depth > 0 && !entry.name.startsWith('.')) {
+      found.push(...(await scanDirectory(entry as FileSystemDirectoryHandle, depth - 1, folder ?? entry.name)));
     }
   }
-  return files;
+  return found;
 }
 
 export function supportsFileSystemAccessApi(): boolean {
@@ -126,49 +118,17 @@ export async function connectAndScanLocalDirectory(
 
   await saveDirectoryHandle(dirHandle);
 
-  const tpackFiles = await scanDirectoryRecursively(dirHandle, 3);
-  const loadedCases: StoredPedagogicalCase[] = [];
-
-  for (let i = 0; i < tpackFiles.length; i++) {
-    const f = tpackFiles[i];
-    if (onProgress) onProgress(i + 1, tpackFiles.length);
+  const files = await scanDirectory(dirHandle, 3);
+  const cases: StoredPedagogicalCase[] = [];
+  for (let i = 0; i < files.length; i++) {
+    onProgress?.(i + 1, files.length);
     try {
-      const buf = await f.arrayBuffer();
-      const uint8 = new Uint8Array(buf);
-      const loaded = await loadTPackFromBuffer(uint8, true);
-      const cleanBase = f.name.replace(/\.(tpack|zip)$/i, '');
-      const nameParts = (loaded.manifest.caseId || cleanBase).split('-');
-      const inferredRegion =
-        nameParts.length >= 4 && ['CT', 'MR', 'RX'].includes(nameParts[0].toUpperCase())
-          ? nameParts[1].replace(/_/g, ' ')
-          : '';
-      const item: StoredPedagogicalCase = {
-        id: loaded.manifest.caseId || cleanBase || `CAS-${Date.now()}`,
-        title: loaded.manifest.title || cleanBase,
-        modality: loaded.manifest.modality,
-        anatomicalRegion: loaded.manifest.anatomicalRegion || inferredRegion,
-        clinicalHistory: loaded.manifest.clinicalHistory || '',
-        diagnosis: loaded.manifest.diagnosis || '',
-        keySliceIndex: loaded.manifest.keySliceIndex,
-        keyWindowKey: loaded.manifest.keyWindowKey,
-        createdAt: new Date().toISOString(),
-        byteSize: uint8.byteLength,
-        source: 'indexeddb',
-        origin: 'local',
-        tpackBytes: uint8,
-        manifest: loaded.manifest,
-      };
-      await saveCaseToIndexedDB(item);
-      loadedCases.push(item);
+      cases.push(await importTPack(new Uint8Array(await files[i].file.arrayBuffer()), files[i].file.name, 'local', files[i].folder));
     } catch {
-      // Ignorer
+      // Fichier illisible : on continue avec les suivants.
     }
   }
-
-  return {
-    folderName: dirHandle.name,
-    cases: loadedCases,
-  };
+  return { folderName: dirHandle.name, cases };
 }
 
 export function extractGoogleDriveId(input: string): string {
@@ -271,31 +231,7 @@ export async function syncFromGoogleDrive(
     const buf = await fileRes.arrayBuffer();
     const uint8 = new Uint8Array(buf);
     try {
-      const loaded = await loadTPackFromBuffer(uint8, true);
-      const cleanBase = entry.name.replace(/\.(tpack|zip)$/i, '');
-      const nameParts = (loaded.manifest.caseId || cleanBase).split('-');
-      const inferredRegion =
-        nameParts.length >= 4 && ['CT', 'MR', 'RX'].includes(nameParts[0].toUpperCase())
-          ? nameParts[1].replace(/_/g, ' ')
-          : '';
-      const item: StoredPedagogicalCase = {
-        id: loaded.manifest.caseId || cleanBase,
-        title: loaded.manifest.title || cleanBase,
-        modality: loaded.manifest.modality,
-        anatomicalRegion: loaded.manifest.anatomicalRegion || inferredRegion,
-        clinicalHistory: loaded.manifest.clinicalHistory || '',
-        diagnosis: loaded.manifest.diagnosis || '',
-        keySliceIndex: loaded.manifest.keySliceIndex,
-        keyWindowKey: loaded.manifest.keyWindowKey,
-        createdAt: new Date().toISOString(),
-        byteSize: uint8.byteLength,
-        source: 'indexeddb',
-        origin: 'drive',
-        tpackBytes: uint8,
-        manifest: loaded.manifest,
-      };
-      await saveCaseToIndexedDB(item);
-      imported.push(item);
+      imported.push(await importTPack(uint8, entry.name, 'drive'));
     } catch {
       // Ignore
     }

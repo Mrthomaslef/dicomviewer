@@ -13,7 +13,7 @@ import {
   loadTPackFromBuffer,
   loadTPackFromFile,
 } from './core/tpackLoader';
-import { listCasesFromIndexedDB } from './core/caseLibraryDb';
+import { listCasesFromIndexedDB, readCaseFile } from './core/caseLibraryDb';
 import { InstallButton, UpdateButton } from './components/DesktopApp';
 import { TPackViewer } from './components/TPackViewer';
 import { CompressionStudio } from './components/CompressionStudio';
@@ -84,10 +84,11 @@ export const App: React.FC = () => {
       // En mode normal (non-embed), charge automatiquement le dernier .tpack enregistré dans IndexedDB s'il existe
       if (!isEmbedMode) {
         const stored = await listCasesFromIndexedDB();
-        if (!cancelled && stored.length > 0 && stored[0].tpackBytes) {
+        const bytes = stored.length > 0 ? await readCaseFile(stored[0].id).catch(() => null) : null;
+        if (!cancelled && bytes) {
           try {
             setIsLoading(true);
-            const loaded = await loadTPackFromBuffer(stored[0].tpackBytes, true);
+            const loaded = await loadTPackFromBuffer(bytes, true);
             if (!cancelled && !openedFromDesktop.current) {
               handleLoadNewArchive(loaded);
             }

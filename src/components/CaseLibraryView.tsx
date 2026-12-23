@@ -1,711 +1,484 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Play,
-  Trash2,
-  Upload,
-  Download,
-  FolderOpen,
-  Cloud,
-  RefreshCw,
-  Search,
-  X,
-  Eye,
-  EyeOff,
-  CheckCircle2,
+  Cloud, Download, FileUp, Folder, FolderInput, FolderPlus, HardDrive, Images, Inbox, MoreVertical, Pencil, RefreshCw,
+  Search, Trash2, Upload,
 } from 'lucide-react';
 import {
-  StoredPedagogicalCase,
-  listCasesFromIndexedDB,
-  deleteCaseFromIndexedDB,
-  saveCaseToIndexedDB,
-  fetchPublicCatalogCases,
+  StoredPedagogicalCase, changeFolder, createFolder, deleteCases, ensureThumb, fetchPublicCatalogCases, importTPack,
+  listCasesFromIndexedDB, listFolders, readCaseFile, updateCases,
 } from '../core/caseLibraryDb';
 import { LoadedTPackArchive, loadTPackFromBuffer } from '../core/tpackLoader';
 import {
-  connectAndScanLocalDirectory,
-  getSavedDirectoryHandle,
-  loadSavedGoogleDriveConfig,
-  supportsFileSystemAccessApi,
+  connectAndScanLocalDirectory, getSavedDirectoryHandle, loadSavedGoogleDriveConfig, supportsFileSystemAccessApi,
   syncFromGoogleDrive,
 } from '../core/storageConnectors';
+import { Floating } from '../viewer/panels';
+import '../viewer/viewer.css';
+import './library.css';
 
 interface CaseLibraryViewProps {
   onOpenArchive: (archive: LoadedTPackArchive) => void;
   refreshTrigger?: number;
 }
 
-export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({
-  onOpenArchive,
-  refreshTrigger = 0,
-}) => {
-  const [librarySource, setLibrarySource] = useState<'local' | 'drive'>('local');
-  const [localCases, setLocalCases] = useState<StoredPedagogicalCase[]>([]);
-  const [publicCases, setPublicCases] = useState<StoredPedagogicalCase[]>([]);
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [searchInAnswerOnly, setSearchInAnswerOnly] = useState<boolean>(false);
-  const [revealedAnswerCaseIds, setRevealedAnswerCaseIds] = useState<Record<string, boolean>>({});
-  const [savedDirHandle, setSavedDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
-  const [connectedFolderName, setConnectedFolderName] = useState<string | null>(null);
-  const [syncStatus, setSyncStatus] = useState<string | null>(null);
-  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+type Exam = StoredPedagogicalCase;
+/** Emplacement affiché : un dossier, ou l'une des deux vues permanentes. */
+type Place = { kind: 'all' } | { kind: 'loose' } | { kind: 'folder'; name: string };
+type Dialog =
+  | { kind: 'folder'; from?: string; ids?: string[] }
+  | { kind: 'rename'; exam: Exam }
+  | { kind: 'delete'; ids: string[] }
+  | { kind: 'drive' };
+type Menu = { x: number; y: number } & ({ kind: 'import' } | { kind: 'exam'; exam: Exam } | { kind: 'move'; ids: string[] });
 
-  const [showDriveModal, setShowDriveModal] = useState<boolean>(false);
-  const [driveFolderUrl, setDriveFolderUrl] = useState<string>('');
-  const [driveApiKey, setDriveApiKey] = useState<string>('');
-  const [driveError, setDriveError] = useState<string | null>(null);
+const PLACE_KEY = 'tpack_library_place_v1';
+const DRAG = 'text/tpack-exams';
+const MODALITY: Record<string, string> = { CT: 'Scanner', MR: 'IRM', RX: 'Radio', CR: 'Radio', DX: 'Radio', XA: 'Radio', US: 'Écho' };
+const REGION: Record<string, string> = {
+  SHOULDER: 'Épaule', KNEE: 'Genou', HIP: 'Hanche', LEG: 'Jambe', PELVIS: 'Bassin', LSPINE: 'Rachis lombaire', CSPINE: 'Rachis cervical',
+  TSPINE: 'Rachis dorsal', SPINE: 'Rachis', WRIST: 'Poignet', HAND: 'Main', ELBOW: 'Coude', ANKLE: 'Cheville', FOOT: 'Pied',
+  CHEST: 'Thorax', ABDOMEN: 'Abdomen', HEAD: 'Crâne', THIGH: 'Cuisse', FOREARM: 'Avant-bras', ARM: 'Bras', EXTREMITY: 'Membres', UPPERLOWERLIMB: 'Membres', CHESTWALL: 'Paroi thoracique',
+};
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const folderFallbackRef = useRef<HTMLInputElement | null>(null);
+const plain = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const nameOf = (c: Exam) => c.customTitle || c.title || c.id;
+const regionOf = (c: Exam) => {
+  const r = (c.anatomicalRegion || '').trim();
+  return REGION[r.toUpperCase().replace(/[^A-Z]/g, '')] ?? (r ? r[0].toUpperCase() + r.slice(1) : '');
+};
+/** Types d'imagerie de l'examen, ex. « Scanner + IRM ». */
+const kindsOf = (c: Exam) =>
+  [...new Set((c.manifest?.series ?? []).map((s) => MODALITY[s.modality] ?? s.modality).concat(c.manifest ? [] : [MODALITY[c.modality] ?? c.modality]))].join(' + ');
+const plural = (n: number, w: string) => `${n} ${w}${n > 1 ? 's' : ''}`;
 
-  const refreshAll = useCallback(async () => {
-    const [loc, pub, handle] = await Promise.all([
-      listCasesFromIndexedDB(),
-      fetchPublicCatalogCases(),
-      getSavedDirectoryHandle(),
-    ]);
-    setLocalCases(loc);
-    setPublicCases(pub);
-    if (handle) {
-      setSavedDirHandle(handle);
-      setConnectedFolderName(handle.name);
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshAll();
-    const savedDrive = loadSavedGoogleDriveConfig();
-    setDriveFolderUrl(savedDrive.folderUrlOrId);
-    setDriveApiKey(savedDrive.apiKey);
-  }, [refreshAll, refreshTrigger]);
-
-  const handleImportTpackFiles = async (files: FileList) => {
-    const valid = Array.from(files).filter(
-      (f) =>
-        (f.name.toLowerCase().endsWith('.tpack') || f.name.toLowerCase().endsWith('.zip')) &&
-        !f.name.startsWith('._')
-    );
-    if (valid.length === 0) return;
-
-    setIsSyncing(true);
+export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive, refreshTrigger = 0 }) => {
+  const [exams, setExams] = useState<Exam[] | null>(null);
+  const [folders, setFolders] = useState<string[]>([]);
+  const [place, setPlaceState] = useState<Place>(() => {
     try {
-      for (let i = 0; i < valid.length; i++) {
-        const file = valid[i];
-        setSyncStatus(`Import (${i + 1}/${valid.length}) : ${file.name}`);
-        try {
-          const buffer = await file.arrayBuffer();
-          const uint8 = new Uint8Array(buffer);
-          const loaded = await loadTPackFromBuffer(uint8, true);
-          const cleanFileBase = file.name.replace(/\.(tpack|zip)$/i, '');
-          const nameParts = (loaded.manifest.caseId || cleanFileBase).split('-');
-          const inferredRegion =
-            nameParts.length >= 4 && ['CT', 'MR', 'RX'].includes(nameParts[0].toUpperCase())
-              ? nameParts[1].replace(/_/g, ' ')
-              : '';
-          const item: StoredPedagogicalCase = {
-            id: loaded.manifest.caseId || cleanFileBase || `CAS-${Date.now()}`,
-            title: loaded.manifest.title || cleanFileBase,
-            modality: loaded.manifest.modality,
-            anatomicalRegion: loaded.manifest.anatomicalRegion || inferredRegion,
-            clinicalHistory: loaded.manifest.clinicalHistory || '',
-            diagnosis: loaded.manifest.diagnosis || '',
-            keySliceIndex: loaded.manifest.keySliceIndex,
-            keyWindowKey: loaded.manifest.keyWindowKey,
-            createdAt: new Date().toISOString(),
-            byteSize: uint8.byteLength,
-            source: 'indexeddb',
-            origin: 'local',
-            tpackBytes: uint8,
-            manifest: loaded.manifest,
-          };
-          await saveCaseToIndexedDB(item);
-        } catch {
-          // Ignorer
-        }
-      }
-      await refreshAll();
-      setLibrarySource('local');
-    } finally {
-      setIsSyncing(false);
-      setSyncStatus(null);
-    }
-  };
-
-  const handleConnectLocalFolder = async (useRemembered: boolean = false) => {
-    if (!supportsFileSystemAccessApi()) {
-      folderFallbackRef.current?.click();
-      return;
-    }
-    setIsSyncing(true);
-    setSyncStatus('Lecture du dossier local...');
-    try {
-      const { folderName } = await connectAndScanLocalDirectory(
-        useRemembered ? savedDirHandle : null,
-        (cur, tot) => setSyncStatus(`Indexation (${cur}/${tot})...`)
-      );
-      setConnectedFolderName(folderName);
-      await refreshAll();
-      setLibrarySource('local');
+      return JSON.parse(localStorage.getItem(PLACE_KEY) || '') as Place;
     } catch {
-      // Annulé
-    } finally {
-      setIsSyncing(false);
-      setSyncStatus(null);
+      return { kind: 'all' };
     }
-  };
+  });
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [over, setOver] = useState<string | null>(null);
+  const [source, setSource] = useState<FileSystemDirectoryHandle | null>(null);
+  const files = useRef<HTMLInputElement>(null);
+  const directory = useRef<HTMLInputElement>(null);
+  const thumbsAsked = useRef(new Set<string>());
 
-  const handleQuickRefreshDrive = async () => {
-    if (!driveFolderUrl.trim() || !driveApiKey.trim()) {
-      setShowDriveModal(true);
-      return;
-    }
-    setDriveError(null);
-    setIsSyncing(true);
+  const refresh = useCallback(async () => {
+    const [mine, shared, dirs, handle] = await Promise.all([
+      listCasesFromIndexedDB(), fetchPublicCatalogCases(), listFolders(), getSavedDirectoryHandle(),
+    ]);
+    setExams([...mine, ...shared.filter((p) => !mine.some((m) => m.id === p.id))]);
+    setFolders(dirs);
+    setSource(handle);
+    setPlaceState((p) => (p.kind === 'folder' && !dirs.includes(p.name) ? { kind: 'all' } : p));
+  }, []);
+  useEffect(() => {
+    void refresh();
+  }, [refresh, refreshTrigger]);
+
+  const goTo = (p: Place) => {
+    setPlaceState(p);
+    setSelected(new Set());
     try {
-      await syncFromGoogleDrive(driveFolderUrl, driveApiKey, (cur, tot, name) => {
-        setSyncStatus(`Google Drive (${cur}/${tot}) : ${name}`);
-      });
-      await refreshAll();
-      setLibrarySource('drive');
-    } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Erreur Google Drive');
-      setShowDriveModal(true);
-    } finally {
-      setIsSyncing(false);
-      setSyncStatus(null);
+      localStorage.setItem(PLACE_KEY, JSON.stringify(p));
+    } catch {
+      // Stockage indisponible.
     }
   };
+  const inPlace = useCallback(
+    (c: Exam, p: Place) => p.kind === 'all' || (p.kind === 'loose' ? !c.folder : c.folder === p.name),
+    []
+  );
+  const words = plain(query.trim()).split(/\s+/).filter(Boolean);
+  // La recherche porte sur toute la bibliothèque, diagnostic et annotations compris.
+  const shown = useMemo(
+    () =>
+      (exams ?? []).filter((c) => {
+        if (!words.length) return inPlace(c, place);
+        const labels = (c.manifest?.series ?? []).flatMap((s) => s.slices.flatMap((x) => (x.annotations ?? []).map((a) => a.label ?? '')));
+        const text = plain([nameOf(c), c.id, regionOf(c), kindsOf(c), c.folder, c.clinicalHistory, c.diagnosis, ...labels].join(' '));
+        return words.every((w) => text.includes(w));
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [exams, place, query, inPlace]
+  );
 
-  const handleSyncDrive = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setDriveError(null);
-    setIsSyncing(true);
+  // Vignettes manquantes : une à la fois, sans bloquer l'affichage.
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      for (const c of shown) {
+        if (stop) return;
+        if (c.thumb || c.source !== 'indexeddb' || thumbsAsked.current.has(c.id)) continue;
+        thumbsAsked.current.add(c.id);
+        const thumb = await ensureThumb(c.id).catch(() => undefined);
+        if (thumb) setExams((l) => l && l.map((x) => (x.id === c.id ? { ...x, thumb } : x)));
+      }
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [shown]);
+
+  const add = async (list: File[]) => {
+    const ok = list.filter((f) => /\.(tpack|zip)$/i.test(f.name) && !f.name.startsWith('._'));
+    if (!ok.length) return;
+    let bad = 0;
+    for (let i = 0; i < ok.length; i++) {
+      const f = ok[i];
+      setStatus(`Import ${i + 1} sur ${ok.length}`);
+      const path = (f.webkitRelativePath || '').split('/');
+      const folder = path.length > 2 ? path[1] : place.kind === 'folder' ? place.name : undefined;
+      await importTPack(new Uint8Array(await f.arrayBuffer()), f.name, 'local', folder).catch(() => bad++);
+    }
+    await refresh();
+    setStatus(bad ? `${plural(bad, 'fichier')} illisible${bad > 1 ? 's' : ''}` : null);
+  };
+  const fromComputer = async (known: FileSystemDirectoryHandle | null) => {
+    if (!supportsFileSystemAccessApi()) return directory.current?.click();
     try {
-      await syncFromGoogleDrive(driveFolderUrl, driveApiKey, (cur, tot, name) => {
-        setSyncStatus(`Google Drive (${cur}/${tot}) : ${name}`);
-      });
-      await refreshAll();
-      setLibrarySource('drive');
-      setShowDriveModal(false);
-    } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Erreur Google Drive');
-    } finally {
-      setIsSyncing(false);
-      setSyncStatus(null);
+      await connectAndScanLocalDirectory(known, (n, t) => setStatus(`Import ${n} sur ${t}`));
+      await refresh();
+    } catch {
+      // Sélection annulée.
     }
+    setStatus(null);
   };
 
-  const handleOpenCase = async (c: StoredPedagogicalCase) => {
-    if (c.tpackBytes) {
-      const loaded = await loadTPackFromBuffer(c.tpackBytes, true);
-      onOpenArchive(loaded);
-    } else if (c.tpackUrl) {
-      const res = await fetch(c.tpackUrl);
-      const buf = await res.arrayBuffer();
-      const loaded = await loadTPackFromBuffer(buf, true);
-      onOpenArchive(loaded);
+  const open = async (c: Exam) => {
+    try {
+      const bytes = c.source === 'indexeddb' ? await readCaseFile(c.id) : null;
+      if (bytes) return onOpenArchive(await loadTPackFromBuffer(bytes, true));
+      if (!c.tpackUrl) throw new Error();
+      onOpenArchive(await loadTPackFromBuffer(await (await fetch(c.tpackUrl)).arrayBuffer(), true));
+    } catch {
+      setStatus(`« ${nameOf(c)} » ne peut pas être ouvert`);
     }
   };
-
-  const handleDownloadCase = (c: StoredPedagogicalCase) => {
-    if (!c.tpackBytes) return;
-    const blob = new Blob(
-      [
-        c.tpackBytes.buffer.slice(
-          c.tpackBytes.byteOffset,
-          c.tpackBytes.byteOffset + c.tpackBytes.byteLength
-        ) as ArrayBuffer,
-      ],
-      { type: 'application/octet-stream' }
-    );
-    const url = URL.createObjectURL(blob);
+  const save = async (c: Exam) => {
+    const bytes = await readCaseFile(c.id);
+    if (!bytes) return;
+    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }));
     const a = document.createElement('a');
     a.href = url;
     a.download = `${c.id}.tpack`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+  const move = async (ids: string[], folder: string | undefined) => {
+    setMenu(null);
+    if (folder) await createFolder(folder);
+    await updateCases(ids, { folder });
+    setSelected(new Set());
+    await refresh();
+  };
+  const sortByRegion = async () => {
+    const byRegion = new Map<string, string[]>();
+    for (const c of (exams ?? []).filter((x) => !x.folder && x.source === 'indexeddb' && regionOf(x))) {
+      byRegion.set(regionOf(c), [...(byRegion.get(regionOf(c)) ?? []), c.id]);
+    }
+    for (const [folder, ids] of byRegion) {
+      await createFolder(folder);
+      await updateCases(ids, { folder });
+    }
+    goTo({ kind: 'all' });
+    await refresh();
   };
 
-  const localLibraryCases = [
-    ...localCases.filter((c) => c.origin !== 'drive'),
-    ...publicCases.filter((p) => !localCases.some((l) => l.id === p.id)),
-  ];
-  const driveLibraryCases = localCases.filter((c) => c.origin === 'drive');
-
-  const activeSourceCases =
-    librarySource === 'local' ? localLibraryCases : driveLibraryCases;
-
-  const normalizeText = (str: string): string =>
-    str
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase();
-
-  const getCaseAnswerText = (c: StoredPedagogicalCase): string => {
-    const parts: string[] = [];
-    if (c.diagnosis) parts.push(c.diagnosis);
-    if (c.explanation) parts.push(c.explanation);
-    if (c.manifest?.diagnosis && c.manifest.diagnosis !== c.diagnosis) {
-      parts.push(c.manifest.diagnosis);
-    }
-    if (c.manifest?.series) {
-      for (const s of c.manifest.series) {
-        for (const sl of s.slices || []) {
-          for (const ann of sl.annotations || []) {
-            if (ann.label) parts.push(ann.label);
-          }
-        }
-      }
-    }
-    return parts.join(' — ');
-  };
-
-  const allCases = activeSourceCases.filter((c) => {
-    const q = normalizeText(searchQuery.trim());
-    if (!q) return true;
-    const words = q.split(/\s+/).filter(Boolean);
-    const answerText = normalizeText(getCaseAnswerText(c));
-
-    if (searchInAnswerOnly) {
-      return words.every((w) => answerText.includes(w));
-    }
-
-    const fullText = normalizeText(
-      [c.id, c.title, c.anatomicalRegion, c.clinicalHistory, getCaseAnswerText(c)].join(' ')
-    );
-    return words.every((w) => fullText.includes(w));
+  const toggle = (id: string) =>
+    setSelected((s) => {
+      const n = new Set(s);
+      if (!n.delete(id)) n.add(id);
+      return n;
+    });
+  const dropOn = (key: string, folder: string | undefined) => ({
+    onDragOver: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes(DRAG)) return;
+      e.preventDefault();
+      setOver(key);
+    },
+    onDragLeave: () => setOver((o) => (o === key ? null : o)),
+    onDrop: (e: React.DragEvent) => {
+      const ids = e.dataTransfer.getData(DRAG);
+      setOver(null);
+      if (!ids) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void move(JSON.parse(ids) as string[], folder);
+    },
   });
 
+  const count = (p: Place) => (exams ?? []).filter((c) => inPlace(c, p)).length;
+  const is = (p: Place) => !words.length && JSON.stringify(p) === JSON.stringify(place);
+  const loose = count({ kind: 'loose' });
+  const title = words.length ? 'Recherche' : place.kind === 'all' ? 'Tous les examens' : place.kind === 'loose' ? 'Non classés' : place.name;
+  const canSort = place.kind === 'loose' && !words.length && shown.some((c) => c.source === 'indexeddb' && regionOf(c));
+  const side = (key: string, p: Place, icon: React.ReactNode, label: string, drop?: string | null) => (
+    <button key={key} type="button" className={`lib-folder ${is(p) ? 'on' : ''} ${over === key ? 'drop' : ''}`} title={label}
+      onClick={() => { setQuery(''); goTo(p); }} {...(drop === undefined ? {} : dropOn(key, drop ?? undefined))}>
+      {icon}
+      <span>{label}</span>
+      <i>{count(p)}</i>
+    </button>
+  );
+  const at = (e: React.MouseEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    return { x: r.right - 210, y: r.bottom + 4 };
+  };
+
   return (
-    <div className="h-full w-full overflow-y-auto bg-[#090D16] p-4 sm:p-6 text-slate-100">
+    <div className="lib">
+      <input ref={files} type="file" multiple accept=".tpack,.zip" className="hidden" onChange={(e) => { void add([...(e.target.files ?? [])]); e.target.value = ''; }} />
       <input
-        ref={fileInputRef}
+        ref={directory}
         type="file"
         multiple
-        accept=".tpack,.zip"
-        className="hidden"
-        onChange={(e) => e.target.files && handleImportTpackFiles(e.target.files)}
-      />
-      <input
-        ref={folderFallbackRef}
-        type="file"
-        multiple
-        // @ts-expect-error webkitdirectory
+        // @ts-expect-error webkitdirectory : sélection d'un dossier sur Safari et Firefox
         webkitdirectory="true"
         className="hidden"
-        onChange={(e) => e.target.files && handleImportTpackFiles(e.target.files)}
+        onChange={(e) => { void add([...(e.target.files ?? [])]); e.target.value = ''; }}
       />
 
-      <div className="max-w-4xl mx-auto space-y-4">
-        {/* Sélecteur de Source : Bibliothèque Locale vs Google Drive */}
-        <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-[#0B101B] border border-slate-800">
-          <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800/80">
-            <button
-              type="button"
-              onClick={() => setLibrarySource('local')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-2 transition cursor-pointer ${
-                librarySource === 'local'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <FolderOpen className="w-4 h-4 shrink-0" />
-              <span>Bibliothèque Locale ({localLibraryCases.length})</span>
-            </button>
+      <nav className="lib-side" aria-label="Dossiers">
+        {side('all', { kind: 'all' }, <Images />, 'Tous les examens')}
+        {(loose > 0 || place.kind === 'loose') && side('loose', { kind: 'loose' }, <Inbox />, 'Non classés', null)}
+        <hr />
+        {folders.map((f) => side(`f:${f}`, { kind: 'folder', name: f }, <Folder />, f, f))}
+        <button type="button" className="lib-folder lib-new" onClick={() => setDialog({ kind: 'folder' })}>
+          <FolderPlus />
+          <span>Nouveau dossier</span>
+        </button>
+      </nav>
 
-            <button
-              type="button"
-              onClick={() => setLibrarySource('drive')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-2 transition cursor-pointer ${
-                librarySource === 'drive'
-                  ? 'bg-emerald-500 text-slate-950 shadow-sm'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Cloud className="w-4 h-4 shrink-0" />
-              <span>Mon Google Drive ({driveLibraryCases.length})</span>
-            </button>
+      <section
+        className={`lib-main ${over === 'files' ? 'drop' : ''}`}
+        onDragOver={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          setOver('files');
+        }}
+        onDragLeave={(e) => e.currentTarget.contains(e.relatedTarget as Node) || setOver(null)}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files.length) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setOver(null);
+          void add([...e.dataTransfer.files]);
+        }}
+      >
+        <header className="lib-head">
+          <h1>{title}</h1>
+          {place.kind === 'folder' && !words.length && (
+            <>
+              <button type="button" className="lib-icon" title="Renommer le dossier" aria-label="Renommer le dossier" onClick={() => setDialog({ kind: 'folder', from: place.name })}><Pencil /></button>
+              <button type="button" className="lib-icon" title="Supprimer le dossier. Ses examens sont conservés." aria-label="Supprimer le dossier"
+                onClick={async () => { const n = place.name; const kept = count(place); await changeFolder(n); goTo(kept ? { kind: 'loose' } : { kind: 'all' }); await refresh(); }}><Trash2 /></button>
+            </>
+          )}
+          <label className="lib-search">
+            <Search />
+            <input type="search" value={query} placeholder="Rechercher" aria-label="Rechercher" onChange={(e) => setQuery(e.target.value)} />
+          </label>
+          <button type="button" className="lib-primary" onClick={(e) => setMenu({ kind: 'import', ...at(e) })}><Upload />Importer</button>
+        </header>
+
+        {status && <div className="lib-status" role="status">{status}</div>}
+        {selected.size > 0 && (
+          <div className="lib-select">
+            <span>{plural(selected.size, 'examen')}</span>
+            <button type="button" onClick={(e) => setMenu({ kind: 'move', ids: [...selected], ...at(e) })}>Ranger</button>
+            <button type="button" onClick={() => setDialog({ kind: 'delete', ids: [...selected] })}>Supprimer</button>
+            <button type="button" onClick={() => setSelected(new Set())}>Annuler</button>
           </div>
+        )}
 
-          {/* Actions contextuelles selon la bibliothèque choisie */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {librarySource === 'local' ? (
-              <>
-                {savedDirHandle && (
-                  <button
-                    type="button"
-                    onClick={() => handleConnectLocalFolder(true)}
-                    disabled={isSyncing}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-cyan-300 flex items-center gap-1 cursor-pointer"
-                    title={`Actualiser "${connectedFolderName}"`}
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                    <span className="max-w-[100px] truncate">{connectedFolderName}</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => handleConnectLocalFolder(false)}
-                  disabled={isSyncing}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
-                  <span>Choisir Dossier Local</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Importer .tpack</span>
-                </button>
-              </>
-            ) : (
-              <>
-                {driveFolderUrl && driveApiKey && (
-                  <button
-                    type="button"
-                    onClick={handleQuickRefreshDrive}
-                    disabled={isSyncing}
-                    className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-emerald-300 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                    <span>Actualiser Drive</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setShowDriveModal(true)}
-                  disabled={isSyncing}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Cloud className="w-3.5 h-3.5" />
-                  <span>Configurer Google Drive</span>
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Barre de recherche + Bouton Chercher par mot dans la réponse */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-          <div className="relative flex-1">
-            <Search
-              className={`w-3.5 h-3.5 absolute left-3.5 top-1/2 -translate-y-1/2 ${
-                searchInAnswerOnly ? 'text-emerald-400' : 'text-slate-500'
-              }`}
-            />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={
-                searchInAnswerOnly
-                  ? 'Chercher un mot dans la réponse (diagnostic, sémiologie, annotations)...'
-                  : librarySource === 'local'
-                  ? 'Rechercher dans votre bibliothèque locale...'
-                  : 'Rechercher dans votre bibliothèque Google Drive...'
-              }
-              className={`w-full pl-9 pr-8 py-2 rounded-xl bg-[#0B101B] border text-xs text-slate-100 focus:outline-none transition ${
-                searchInAnswerOnly
-                  ? 'border-emerald-500/70 focus:border-emerald-400 bg-emerald-950/15'
-                  : 'border-slate-800 focus:border-cyan-500'
-              }`}
-            />
-            {searchQuery && (
+        <div className="lib-grid">
+          {canSort && loose > 2 && selected.size === 0 && (
+            <div className="lib-select" style={{ gridColumn: '1 / -1', margin: 0 }}>
+              <span>Créer un dossier par région du corps ?</span>
+              <button type="button" onClick={() => void sortByRegion()}>Ranger par région</button>
+            </div>
+          )}
+          {shown.map((c) => (
+            <article
+              key={c.id}
+              className={`lib-card ${selected.has(c.id) ? 'sel' : ''}`}
+              data-exam={c.id}
+              draggable={c.source === 'indexeddb'}
+              onDragStart={(e) => {
+                e.dataTransfer.setData(DRAG, JSON.stringify(selected.has(c.id) ? [...selected] : [c.id]));
+                e.dataTransfer.effectAllowed = 'move';
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setMenu({ kind: 'exam', exam: c, x: e.clientX, y: e.clientY });
+              }}
+            >
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
-                title="Effacer la recherche"
+                className="lib-open"
+                title={nameOf(c)}
+                onClick={(e) => ((e.metaKey || e.ctrlKey || selected.size > 0) && c.source === 'indexeddb' ? toggle(c.id) : void open(c))}
               >
-                <X className="w-3.5 h-3.5" />
+                <div className="lib-img">
+                  {c.thumb && <img src={c.thumb} alt="" draggable={false} />}
+                  <em>{kindsOf(c)}</em>
+                </div>
+                <b>{nameOf(c)}</b>
+                <small>{[(place.kind !== 'folder' || words.length > 0) && c.folder, regionOf(c) !== c.folder && regionOf(c), c.manifest && plural(c.manifest.series.length, 'série')].filter(Boolean).join(' · ')}</small>
               </button>
-            )}
-          </div>
+              {c.source === 'indexeddb' && (
+                <button type="button" className="lib-more" aria-label={`Actions pour ${nameOf(c)}`} onClick={(e) => setMenu({ kind: 'exam', exam: c, ...at(e) })}><MoreVertical size={17} /></button>
+              )}
+            </article>
+          ))}
+          {exams && shown.length === 0 && (
+            <div className="lib-empty">
+              {words.length ? <Search /> : <Folder />}
+              <p>{words.length ? 'Aucun examen ne correspond' : place.kind === 'folder' ? 'Dossier vide. Glissez-y des examens ou des fichiers .tpack.' : 'Aucun examen. Glissez ici vos fichiers .tpack.'}</p>
+            </div>
+          )}
+        </div>
+      </section>
 
-          <button
-            type="button"
-            onClick={() => {
-              const next = !searchInAnswerOnly;
-              setSearchInAnswerOnly(next);
-              setTimeout(() => searchInputRef.current?.focus(), 0);
-            }}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition cursor-pointer shrink-0 ${
-              searchInAnswerOnly
-                ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-sm'
-                : 'bg-[#0B101B] hover:bg-slate-900 text-emerald-300 border-slate-800 hover:border-emerald-500/40'
-            }`}
-            title="Filtrer uniquement par mot contenu dans la réponse (diagnostic, sémiologie et annotations)"
-          >
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-            <span>Chercher dans la réponse</span>
+      {menu && (
+        <Floating key={menu.kind} x={menu.x} y={menu.y} className="menu" onClose={() => setMenu(null)}>
+          {menu.kind === 'import' && (
+            <>
+              <button type="button" onClick={() => { setMenu(null); files.current?.click(); }}><FileUp /><span>Fichiers .tpack</span></button>
+              <button type="button" onClick={() => { setMenu(null); void fromComputer(null); }}><HardDrive /><span>Dossier de l’ordinateur</span></button>
+              {source && <button type="button" onClick={() => { setMenu(null); void fromComputer(source); }}><RefreshCw /><span>Actualiser « {source.name} »</span></button>}
+              <button type="button" onClick={() => { setMenu(null); setDialog({ kind: 'drive' }); }}><Cloud /><span>Google Drive</span></button>
+            </>
+          )}
+          {menu.kind === 'exam' && (
+            <>
+              <button type="button" onClick={() => setMenu({ kind: 'move', ids: [menu.exam.id], x: menu.x, y: menu.y })}><FolderInput /><span>Ranger dans…</span></button>
+              <button type="button" onClick={() => { setMenu(null); setDialog({ kind: 'rename', exam: menu.exam }); }}><Pencil /><span>Renommer</span></button>
+              <button type="button" onClick={() => { setMenu(null); void save(menu.exam); }}><Download /><span>Enregistrer le fichier</span></button>
+              <hr />
+              <button type="button" onClick={() => { setMenu(null); setDialog({ kind: 'delete', ids: [menu.exam.id] }); }}><Trash2 /><span>Supprimer</span></button>
+            </>
+          )}
+          {menu.kind === 'move' && (
+            <>
+              {folders.map((f) => (
+                <button type="button" key={f} onClick={() => void move(menu.ids, f)}><Folder /><span>{f}</span></button>
+              ))}
+              {(exams ?? []).some((c) => menu.ids.includes(c.id) && c.folder) && <button type="button" onClick={() => void move(menu.ids, undefined)}><Inbox /><span>Non classés</span></button>}
+              {folders.length > 0 && <hr />}
+              <button type="button" onClick={() => { setMenu(null); setDialog({ kind: 'folder', ids: menu.ids }); }}><FolderPlus /><span>Nouveau dossier</span></button>
+            </>
+          )}
+        </Floating>
+      )}
+
+      {dialog && (
+        <LibraryDialog
+          dialog={dialog}
+          folders={folders}
+          onClose={() => setDialog(null)}
+          onFolder={async (name) => {
+            if (dialog.kind !== 'folder') return;
+            if (dialog.ids) await move(dialog.ids, name);
+            else if (dialog.from) await changeFolder(dialog.from, name);
+            else await createFolder(name);
+            await refresh();
+            if (!dialog.ids) goTo({ kind: 'folder', name });
+            setDialog(null);
+          }}
+          onRename={async (name) => {
+            if (dialog.kind === 'rename') await updateCases([dialog.exam.id], { customTitle: name });
+            await refresh();
+            setDialog(null);
+          }}
+          onDelete={async () => {
+            if (dialog.kind === 'delete') await deleteCases(dialog.ids);
+            setSelected(new Set());
+            await refresh();
+            setDialog(null);
+          }}
+          onDrive={async (url, key) => {
+            await syncFromGoogleDrive(url, key, (n, t) => setStatus(`Import ${n} sur ${t}`)).finally(() => setStatus(null));
+            await refresh();
+            setDialog(null);
+          }}
+          onlyHere={dialog.kind === 'delete' && dialog.ids.some((id) => !exams!.find((c) => c.id === id)?.origin)}
+          examName={dialog.kind === 'delete' && dialog.ids.length === 1 ? nameOf(exams!.find((c) => c.id === dialog.ids[0])!) : ''}
+        />
+      )}
+    </div>
+  );
+};
+
+const LibraryDialog: React.FC<{
+  dialog: Dialog;
+  folders: string[];
+  examName: string;
+  /** Créé dans le Studio : la bibliothèque peut en être le seul exemplaire. */
+  onlyHere: boolean;
+  onClose(): void;
+  onFolder(name: string): Promise<void>;
+  onRename(name: string): Promise<void>;
+  onDelete(): Promise<void>;
+  onDrive(url: string, key: string): Promise<void>;
+}> = ({ dialog, folders, examName, onlyHere, onClose, onFolder, onRename, onDelete, onDrive }) => {
+  const drive = useMemo(loadSavedGoogleDriveConfig, []);
+  const [text, setText] = useState(
+    dialog.kind === 'folder' ? dialog.from ?? '' : dialog.kind === 'rename' ? nameOf(dialog.exam) : dialog.kind === 'drive' ? drive.folderUrlOrId : ''
+  );
+  const [key, setKey] = useState(drive.apiKey);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const title = {
+    folder: dialog.kind === 'folder' && dialog.from ? 'Renommer le dossier' : 'Nouveau dossier',
+    rename: 'Renommer l’examen',
+    delete: dialog.kind === 'delete' && dialog.ids.length > 1 ? `Supprimer ${dialog.ids.length} examens ?` : 'Supprimer cet examen ?',
+    drive: 'Importer de Google Drive',
+  }[dialog.kind];
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = text.trim();
+    if (dialog.kind !== 'delete' && !name) return;
+    if (dialog.kind === 'folder' && name !== dialog.from && folders.some((f) => plain(f) === plain(name) && f !== dialog.from)) {
+      return setError('Ce dossier existe déjà');
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await (dialog.kind === 'folder' ? onFolder(name) : dialog.kind === 'rename' ? onRename(name) : dialog.kind === 'delete' ? onDelete() : onDrive(name, key));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action impossible');
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="lib-back" onPointerDown={(e) => e.target === e.currentTarget && !busy && onClose()} onKeyDown={(e) => e.key === 'Escape' && !busy && onClose()}>
+      <form className="lib-dialog" role="dialog" aria-label={title} onSubmit={submit}>
+        <h2>{title}</h2>
+        {dialog.kind === 'delete' ? (
+          <p>{examName ? `« ${examName} » sera retiré` : 'Ils seront retirés'} de la bibliothèque. {onlyHere ? 'Il n’en existe peut-être pas d’autre copie : enregistrez d’abord le fichier pour le garder.' : 'Le fichier d’origine n’est pas touché.'}</p>
+        ) : (
+          <input autoFocus value={text} placeholder={dialog.kind === 'drive' ? 'Lien du dossier partagé' : 'Nom'} aria-label={dialog.kind === 'drive' ? 'Lien du dossier partagé' : 'Nom'} onFocus={(e) => e.target.select()} onChange={(e) => setText(e.target.value)} />
+        )}
+        {dialog.kind === 'drive' && <input type="password" value={key} placeholder="Clé API Google" aria-label="Clé API Google" onChange={(e) => setKey(e.target.value)} />}
+        {error && <p className="err">{error}</p>}
+        <div>
+          <button type="button" disabled={busy} onClick={onClose}>Annuler</button>
+          <button type="submit" autoFocus={dialog.kind === 'delete'} disabled={busy} className={dialog.kind === 'delete' ? 'del' : 'go'}>
+            {dialog.kind === 'delete' ? 'Supprimer' : dialog.kind === 'drive' ? 'Importer' : dialog.kind === 'folder' && !dialog.from ? 'Créer' : 'Renommer'}
           </button>
         </div>
-
-        {syncStatus && (
-          <div className="p-2.5 rounded-lg bg-cyan-950/60 border border-cyan-500/30 text-xs text-cyan-200 flex items-center gap-2">
-            <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-            <span>{syncStatus}</span>
-          </div>
-        )}
-
-        {/* État vide guidé si aucun cas dans la source sélectionnée */}
-        {allCases.length === 0 && (
-          <div className="rounded-2xl bg-[#0B101B] border border-slate-800 p-8 text-center space-y-3">
-            {librarySource === 'local' ? (
-              <>
-                <FolderOpen className="w-8 h-8 text-cyan-400 mx-auto opacity-80" />
-                <div className="text-sm font-bold text-white">
-                  Aucun cas dans votre Bibliothèque Locale
-                </div>
-                <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Pointez vers un dossier local contenant vos fichiers .tpack ou importez directement un fichier .tpack.
-                </p>
-                <div className="flex items-center justify-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleConnectLocalFolder(false)}
-                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-300 cursor-pointer"
-                  >
-                    Choisir un dossier local
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-xs font-semibold text-slate-950 cursor-pointer"
-                  >
-                    Importer un .tpack
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <Cloud className="w-8 h-8 text-emerald-400 mx-auto opacity-80" />
-                <div className="text-sm font-bold text-white">
-                  Aucun cas synchronisé depuis votre Google Drive
-                </div>
-                <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Connectez votre dossier Google Drive pour accéder à l&apos;ensemble de votre bibliothèque .tpack dans le Cloud.
-                </p>
-                <div className="flex items-center justify-center gap-2 pt-1">
-                  {driveFolderUrl && driveApiKey && (
-                    <button
-                      type="button"
-                      onClick={handleQuickRefreshDrive}
-                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-emerald-300 cursor-pointer"
-                    >
-                      Synchroniser maintenant
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setShowDriveModal(true)}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-xs font-semibold text-slate-950 cursor-pointer"
-                  >
-                    Connecter mon Google Drive
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* Grille des Cas */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {allCases.map((c) => {
-            const answerText = getCaseAnswerText(c);
-            const isAnswerRevealed = !!revealedAnswerCaseIds[c.id];
-            return (
-              <div
-                key={`${c.source}_${c.id}`}
-                onClick={() => handleOpenCase(c)}
-                className="rounded-xl bg-[#0B101B] border border-slate-800 hover:border-cyan-500/40 p-4 flex flex-col justify-between gap-3 transition cursor-pointer group"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-mono font-bold text-[10px]">
-                        {c.modality}
-                      </span>
-                      {c.anatomicalRegion && (
-                        <span className="text-xs text-slate-400">{c.anatomicalRegion}</span>
-                      )}
-                    </div>
-                    <span className="text-[11px] text-slate-500 font-mono">
-                      {(c.byteSize / 1024).toFixed(0)} Ko
-                    </span>
-                  </div>
-
-                  <h3 className="text-sm font-bold text-white group-hover:text-cyan-300 transition">
-                    {c.title}
-                  </h3>
-                  {c.clinicalHistory && (
-                    <p className="text-xs text-slate-400 line-clamp-2">{c.clinicalHistory}</p>
-                  )}
-
-                  {searchInAnswerOnly && searchQuery.trim() && (
-                    <div
-                      className="pt-1"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300">
-                          <CheckCircle2 className="w-3 h-3" />
-                          Mot trouvé dans la réponse
-                        </span>
-                        {answerText && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRevealedAnswerCaseIds((prev) => ({
-                                ...prev,
-                                [c.id]: !prev[c.id],
-                              }))
-                            }
-                            className="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
-                          >
-                            {isAnswerRevealed ? (
-                              <>
-                                <EyeOff className="w-3 h-3" /> Masquer réponse
-                              </>
-                            ) : (
-                              <>
-                                <Eye className="w-3 h-3" /> Voir réponse
-                              </>
-                            )}
-                          </button>
-                        )}
-                      </div>
-                      {isAnswerRevealed && answerText && (
-                        <div className="mt-1.5 p-2 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-[11px] text-emerald-100 leading-snug">
-                          {answerText}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between">
-                  <span className="text-xs font-semibold text-cyan-400 flex items-center gap-1">
-                    <Play className="w-3 h-3 fill-current" /> Ouvrir
-                  </span>
-
-                  <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                    {c.tpackBytes && (
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadCase(c)}
-                        className="p-1.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-cyan-300"
-                        title="Télécharger .tpack"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-
-                    {c.source === 'indexeddb' && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await deleteCaseFromIndexedDB(c.id);
-                          await refreshAll();
-                        }}
-                        className="p-1.5 rounded bg-slate-900 hover:bg-red-950/60 text-slate-400 hover:text-red-300"
-                        title="Supprimer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Modal Google Drive */}
-      {showDriveModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setShowDriveModal(false)}
-        >
-          <div
-            className="bg-[#0B101B] border border-slate-800 rounded-2xl max-w-md w-full p-4 space-y-3 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
-                <Cloud className="w-4 h-4" />
-                <span>Connecter un Dossier Google Drive</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowDriveModal(false)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSyncDrive} className="space-y-3 text-xs">
-              <div>
-                <label className="text-slate-400 block mb-1">
-                  Lien ou ID du dossier Google Drive partagé
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={driveFolderUrl}
-                  onChange={(e) => setDriveFolderUrl(e.target.value)}
-                  placeholder="https://drive.google.com/drive/folders/..."
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100"
-                />
-              </div>
-
-              <div>
-                <label className="text-slate-400 block mb-1">Clé API Google Drive</label>
-                <input
-                  type="password"
-                  required
-                  value={driveApiKey}
-                  onChange={(e) => setDriveApiKey(e.target.value)}
-                  placeholder="AIzaSy..."
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 font-mono"
-                />
-              </div>
-
-              {driveError && (
-                <div className="p-2 rounded bg-red-950/70 border border-red-500/40 text-red-200 text-[11px]">
-                  {driveError}
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowDriveModal(false)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSyncing}
-                  className="px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-semibold cursor-pointer"
-                >
-                  Synchroniser
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      </form>
     </div>
   );
 };

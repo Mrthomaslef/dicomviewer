@@ -1,5 +1,5 @@
+.ws, .lib { --bg: #0b0d10; --panel: #14171c; --line: #252a32; --ink: #e6e9ee; --dim: #8b94a3; --hi: #5bc0ff; --hi-bg: rgba(91, 192, 255, .16); }
 .ws {
-  --bg: #0b0d10; --panel: #14171c; --line: #252a32; --ink: #e6e9ee; --dim: #8b94a3; --hi: #5bc0ff; --hi-bg: rgba(91, 192, 255, .16);
   position: relative; display: grid; width: 100%; height: 100%; overflow: hidden;
   grid-template: 'tabs tabs tabs' auto 'bar bar bar' 44px 'strip grid teach' minmax(0, 1fr) / auto minmax(0, 1fr) auto;
   background: var(--bg); color: var(--ink); font-size: 13px; touch-action: manipulation;
@@ -88,20 +88,20 @@
 .ws .vp-loading div { height: 100%; border-radius: 2px; background: var(--hi); }
 
 /* Menus */
-.ws .float-back { position: fixed; inset: 0; z-index: 60; }
-.ws .float { position: fixed; min-width: 200px; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border-radius: 10px; background: #191d23; border: 1px solid #323945; box-shadow: 0 12px 34px rgba(0, 0, 0, .55); }
-.ws .menu > button, .ws .preset > button:first-child, .ws .only-touch > button, .ws .only-phone > button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 0 8px; border-radius: 6px; text-align: left; }
-.ws .menu button:hover:not(:disabled) { background: #262c35; }
-.ws .menu button:disabled { opacity: .38; cursor: default; }
-.ws .menu button.on { color: var(--hi); }
-.ws .menu svg { width: 16px; height: 16px; }
-.ws .menu span { flex: 1; white-space: nowrap; }
-.ws .menu span.one { font-size: 11.5px; font-weight: 700; }
-.ws .menu hr { margin: 6px 4px; border: 0; border-top: 1px solid var(--line); }
-.ws .menu small { display: block; padding: 2px 8px 6px; max-width: 230px; color: #d8b46a; font-size: 11.5px; }
+:is(.ws, .lib) .float-back { position: fixed; inset: 0; z-index: 60; }
+:is(.ws, .lib) .float { position: fixed; min-width: 200px; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border-radius: 10px; background: #191d23; border: 1px solid #323945; box-shadow: 0 12px 34px rgba(0, 0, 0, .55); }
+:is(.ws, .lib) .menu > button, :is(.ws, .lib) .preset > button:first-child, :is(.ws, .lib) .only-touch > button, :is(.ws, .lib) .only-phone > button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 0 8px; border-radius: 6px; text-align: left; }
+:is(.ws, .lib) .menu button:hover:not(:disabled) { background: #262c35; }
+:is(.ws, .lib) .menu button:disabled { opacity: .38; cursor: default; }
+:is(.ws, .lib) .menu button.on { color: var(--hi); }
+:is(.ws, .lib) .menu svg { width: 16px; height: 16px; }
+:is(.ws, .lib) .menu span { flex: 1; white-space: nowrap; }
+:is(.ws, .lib) .menu span.one { font-size: 11.5px; font-weight: 700; }
+:is(.ws, .lib) .menu hr { margin: 6px 4px; border: 0; border-top: 1px solid var(--line); }
+:is(.ws, .lib) .menu small { display: block; padding: 2px 8px 6px; max-width: 230px; color: #d8b46a; font-size: 11.5px; }
 .ws kbd { font: inherit; font-size: 11.5px; color: var(--dim); white-space: nowrap; }
-.ws .menu .icons { display: flex; gap: 2px; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
-.ws .menu .icons button { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 6px; }
+:is(.ws, .lib) .menu .icons { display: flex; gap: 2px; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
+:is(.ws, .lib) .menu .icons button { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 6px; }
 .ws .planes { display: flex; gap: 4px; padding: 2px 6px 6px; }
 .ws .planes button { flex: 1; height: 28px; padding: 0 8px; border-radius: 6px; background: #232932; font-size: 12px; }
 .ws .preset { display: flex; align-items: center; }
