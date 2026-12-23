@@ -10,6 +10,14 @@ contextBridge.exposeInMainWorld('tpackDesktop', {
   onOpenFiles(callback) {
     ipcRenderer.on('open-files', (_event, files) => callback(files));
   },
+  /** Compte rendu assisté : Claude Code de cet ordinateur. */
+  ai: {
+    status: () => ipcRenderer.invoke('ai-status'),
+    setup: () => ipcRenderer.invoke('ai-setup'),
+    start: (o) => ipcRenderer.invoke('ai-start', o),
+    ask: (o) => ipcRenderer.invoke('ai-ask', o),
+    stop: () => ipcRenderer.invoke('ai-stop'),
+  },
   checkUpdate: () => ipcRenderer.invoke('update-check'),
   onUpdateProgress(callback) {
     ipcRenderer.on('update-progress', (_event, ratio) => callback(ratio));

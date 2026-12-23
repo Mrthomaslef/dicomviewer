@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { Interface, download } = require('./updater.cjs');
+const { Assistant } = require('./ai.cjs');
 
 const WEB = path.join(__dirname, 'web');
 const DOWNLOAD = process.env.TPACK_DOWNLOAD_URL || 'https://github.com/Mrthomaslef/dicomviewer/releases/latest/download/';
@@ -197,6 +198,18 @@ ipcMain.on('ready', () => {
   files.slice(-1).forEach(openFile);
 });
 
+let assistant = null;
+ipcMain.handle('ai-status', () => assistant.status());
+ipcMain.handle('ai-setup', async () => {
+  const r = await dialog.showOpenDialog(win, { message: 'Dossier contenant vos consignes et vos CR types', properties: ['openDirectory'] });
+  if (!r.canceled) assistant.setFolder(r.filePaths[0]);
+  return assistant.status();
+});
+ipcMain.handle('ai-start', (_e, o) => assistant.start(o));
+ipcMain.handle('ai-ask', (_e, o) => assistant.ask(o));
+ipcMain.handle('ai-stop', () => assistant.stop());
+app.on('will-quit', () => assistant?.stop());
+
 ipcMain.handle('update-check', async () => {
   const version = `${app.getVersion()}.${ui.build}`;
   try {
@@ -263,6 +276,7 @@ ipcMain.on('update-apply', (_e, exam) => {
 });
 
 app.whenReady().then(() => {
+  assistant = new Assistant(app.getPath('userData'));
   ui = new Interface({
     packaged: WEB,
     store: app.getPath('userData'),

@@ -31,6 +31,14 @@ declare global {
       /** Depuis la 2.2 : recherche à la demande et installation complète. */
       checkUpdate?(): Promise<{ state: 'ready' | 'current' | 'offline'; full?: boolean; version: string }>;
       onUpdateProgress?(cb: (ratio: number) => void): void;
+      /** Depuis la 2.3 : Claude Code installé sur cet ordinateur. */
+      ai?: {
+        status(): Promise<{ available: boolean; style: boolean }>;
+        setup(): Promise<{ style: boolean }>;
+        start(o: { system: string; modality: string }): Promise<void>;
+        ask(o: { text: string; images: string[] }): Promise<{ text?: string; error?: string }>;
+        stop(): Promise<void>;
+      };
     };
   }
 }
@@ -51,7 +59,7 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   // Un fichier demandé explicitement passe avant le dernier cas de la bibliothèque.
-  const openedFromDesktop = useRef(false);
+  const openedByHand = useRef(false);
 
   const handleLoadNewArchive = useCallback((newArchive: LoadedTPackArchive) => {
     setErrorMsg(null);
@@ -68,6 +76,7 @@ export const App: React.FC = () => {
   const openFiles = useCallback(
     async (files: File[]) => {
       if (!files.length) return;
+      openedByHand.current = true;
       setErrorMsg(null);
       setIsLoading(true);
       setProgress(null);
@@ -129,7 +138,7 @@ export const App: React.FC = () => {
           try {
             setIsLoading(true);
             const loaded = await loadTPackFromBuffer(bytes, true);
-            if (!cancelled && !openedFromDesktop.current) {
+            if (!cancelled && !openedByHand.current) {
               handleLoadNewArchive(loaded);
             }
           } catch {
@@ -207,11 +216,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     const d = window.tpackDesktop;
     d?.onOpenFile(({ name, bytes }) => {
-      openedFromDesktop.current = true;
+      openedByHand.current = true;
       void openFiles([new File([bytes as BlobPart], /\.\w+$/.test(name) ? name : `${name}.tpack`)]);
     });
     d?.onOpenFiles?.(async (list) => {
-      openedFromDesktop.current = true;
+      openedByHand.current = true;
       setIsLoading(true);
       const files: File[] = [];
       for (let i = 0; i < list.length; i += 8) {

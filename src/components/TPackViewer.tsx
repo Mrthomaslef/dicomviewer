@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowUpRight, ChevronDown, Circle, Columns2, Columns3, Contrast, Crosshair, Eye, FlipHorizontal2, FlipVertical2,
-  Focus, GraduationCap, Grid2x2, Keyboard, Layers, Link2, Maximize, Maximize2, MoreHorizontal, MousePointer2, Move,
+  FileText, Focus, GraduationCap, Grid2x2, Keyboard, Layers, Link2, Maximize, Maximize2, MoreHorizontal, MousePointer2, Move,
   Pause, PanelLeft, Play, Rotate3d, RotateCcw, RotateCw, Ruler, Save, Scaling, Spline, Square, Trash2, Type,
   Undo2, Axis3d, X,
 } from 'lucide-react';
@@ -14,6 +14,7 @@ import { Controller, Viewport, space } from '../viewer/Viewport';
 import { ActionId, Bindings, comboOf, defaultBindings, loadBindings, prettyCombo, saveBindings } from '../viewer/shortcuts';
 import { presetsOf, savePreset, domainOf } from '../viewer/window';
 import { AnnotatedSlice, AskBox, Floating, HelpPanel, TeachingPanel, Thumb, cleanName } from '../viewer/panels';
+import { ReportPanel } from '../viewer/ReportPanel';
 import '../viewer/viewer.css';
 
 interface TPackViewerProps {
@@ -89,6 +90,12 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const [showAnnotations, setShowAnnotations] = useState(false);
   const [strip, setStrip] = useState(true);
   const [teaching, setTeaching] = useState(false);
+  // Une fois ouvert, le panneau garde son contenu même masqué.
+  const [report, setReport] = useState<'none' | 'open' | 'hidden'>('none');
+  const [canReport, setCanReport] = useState(false);
+  useEffect(() => {
+    void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available));
+  }, []);
   const [revealed, setRevealed] = useState(false);
   const [help, setHelp] = useState(false);
   const [cine, setCine] = useState<number | null>(null);
@@ -944,13 +951,20 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         case 'rotL': return ctl.patch(i, { rot: (v.rot + 3) % 4 });
         case 'overlay': return setOverlay((x) => !x);
         case 'strip': return setStrip((x) => !x);
-        case 'teaching': return embedded ? undefined : setTeaching((x) => !x);
+        case 'teaching':
+          if (embedded) return;
+          setReport((r) => (r === 'open' ? 'hidden' : r));
+          return setTeaching((x) => !x);
+        case 'report':
+          if (!canReport) return say('Pré-compte rendu : dans l’application, avec Claude Code installé');
+          setTeaching(false);
+          return setReport((r) => (r === 'open' ? 'hidden' : 'open'));
         case 'annotations': return setShowAnnotations((x) => !x);
         case 'help': return setHelp((x) => !x);
       }
     },
     [applyPreset, ctl, embedded, fullscreen, goKeySlice, model, oneToOne, pickTool, removeGraphics, reset, series,
-      setLayout, showPlane, showSeries, toggleLink, toggleMip, toggleRecon, toggleSwivel]
+      setLayout, showPlane, showSeries, toggleLink, toggleMip, toggleRecon, toggleSwivel, canReport]
   );
 
   /* ---------- Clavier ---------- */
@@ -1127,6 +1141,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         <div className="grow" />
         {series.length > 1 && btn(strip, 'strip', 'Séries', <PanelLeft />, 'wide')}
         {btn(false, 'help', 'Raccourcis', <Keyboard />, 'wide')}
+        {canReport && btn(report === 'open', 'report', 'Pré-compte rendu', <FileText />, 'teach-btn')}
         {!embedded && btn(teaching, 'teaching', 'Cas et réponse', <GraduationCap />, 'teach-btn')}
         <button type="button" className="tb touch" aria-label="Plus d’outils" onClick={(e) => ctl.openMenu(active, e.clientX, e.clientY)}><MoreHorizontal /></button>
       </div>
@@ -1185,6 +1200,23 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
           );
         })}
       </div>
+
+      {report !== 'none' && (
+        <ReportPanel
+          archive={archive}
+          hidden={report !== 'open'}
+          onGoTo={showAt}
+          capture={() => {
+            const i = st.current.active;
+            const v = st.current.views[i];
+            const c = root.current?.querySelector<HTMLCanvasElement>(`[data-viewport="${i}"] > canvas`);
+            if (!c || c.dataset.ready !== '1') return null;
+            const m = model.manifest(v.seriesId);
+            return { image: c.toDataURL('image/jpeg', 0.9).split(',')[1], label: `S${series.indexOf(m) + 1} · ${v.mpr ? 'plan reconstruit' : v.slice + 1}` };
+          }}
+          onClose={() => setReport('hidden')}
+        />
+      )}
 
       {teaching && !embedded && (
         <TeachingPanel

@@ -1,7 +1,7 @@
 {
   "name": "tpack-pacs",
   "productName": "TPack PACS",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "description": "Lecteur d'imagerie .tpack",
   "author": "Thomas Lefevre",
@@ -30,6 +30,7 @@
       "main.cjs",
       "preload.cjs",
       "updater.cjs",
+      "ai.cjs",
       "update-key.pub",
       "web/**/*"
     ],

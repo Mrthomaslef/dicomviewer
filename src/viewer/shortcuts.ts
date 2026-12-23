@@ -11,7 +11,7 @@ export type ActionId =
   | 'nextSeries' | 'prevSeries' | 'nextView' | 'maximize' | 'fullscreen'
   | 'layout11' | 'layout12' | 'layout13' | 'layout22' | 'layout23' | 'link' | 'unlink' | 'refLines'
   | 'reset' | 'fit' | 'oneToOne' | 'invert' | 'flipH' | 'flipV' | 'rotR' | 'rotL' | 'slabUp' | 'slabDown'
-  | 'overlay' | 'strip' | 'teaching' | 'annotations' | 'help';
+  | 'overlay' | 'strip' | 'teaching' | 'report' | 'annotations' | 'help';
 
 interface ActionDef {
   id: ActionId;
@@ -85,6 +85,7 @@ export const ACTIONS: ActionDef[] = [
 
   { id: 'strip', group: 'Affichage', label: 'Bandeau des séries', keys: ['B'] },
   { id: 'overlay', group: 'Affichage', label: 'Infos sur l’image', keys: ['O'] },
+  { id: 'report', group: 'Affichage', label: 'Pré-compte rendu', keys: ['Shift+R'] },
   { id: 'teaching', group: 'Affichage', label: 'Cas et réponse', keys: ['Q'] },
   { id: 'annotations', group: 'Affichage', label: 'Annotations du cas', keys: ['Shift+A'] },
   { id: 'fullscreen', group: 'Affichage', label: 'Plein écran', keys: ['Shift+Enter'] },

@@ -176,6 +176,7 @@ async function toArchive(series: ParsedDicomSeries[], studies: string[]): Promis
     title: main.studyDescription || series[0].description,
     modality: main.modality,
     anatomicalRegion: series.find((s) => s.bodyPartExamined)?.bodyPartExamined,
+    ...(series.some((s) => s.slices.some((x) => x.identified)) ? { identified: true } : {}),
     series: manifests,
   };
   return {
