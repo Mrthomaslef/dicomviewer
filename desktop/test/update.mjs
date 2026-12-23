@@ -11,7 +11,7 @@ delete process.env.ELECTRON_RUN_AS_NODE;
 const root = path.resolve(import.meta.dirname, '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tpack-'));
 const appDir = path.join(tmp, 'app');
-for (const f of ['main.cjs', 'preload.cjs', 'updater.cjs', 'package.json', 'web']) fs.cpSync(path.join(root, f), path.join(appDir, f), { recursive: true });
+for (const f of ['main.cjs', 'preload.cjs', 'updater.cjs', 'ai.cjs', 'package.json', 'web']) fs.cpSync(path.join(root, f), path.join(appDir, f), { recursive: true });
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
 fs.writeFileSync(path.join(appDir, 'update-key.pub'), publicKey.export({ type: 'spki', format: 'der' }).toString('base64'));
 const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json')));
