@@ -1,0 +1,40 @@
+{
+  "name": "tpack-pacs",
+  "productName": "TPack PACS",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Lecteur d'imagerie .tpack",
+  "author": "Thomas Lefevre",
+  "main": "main.cjs",
+  "scripts": {
+    "web": "npm --prefix .. run build && node copy-web.mjs",
+    "start": "electron .",
+    "test": "node test/smoke.mjs",
+    "dist:mac": "npm run web && electron-builder --mac --publish never",
+    "dist:win": "npm run web && electron-builder --win --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "playwright-core": "1.65.1"
+  },
+  "build": {
+    "appId": "fr.thomaslefevre.tpackpacs",
+    "productName": "TPack PACS",
+    "artifactName": "TPack-PACS-${version}-${os}.${ext}",
+    "directories": { "output": "out", "buildResources": "build" },
+    "files": ["main.cjs", "preload.cjs", "web/**/*"],
+    "electronLanguages": ["fr", "en"],
+    "fileAssociations": [{ "ext": "tpack", "name": "Examen TPack", "role": "Viewer" }],
+    "mac": {
+      "target": [{ "target": "dmg", "arch": ["universal"] }],
+      "category": "public.app-category.medical",
+      "identity": "-",
+      "hardenedRuntime": false
+    },
+    "dmg": { "title": "TPack PACS" },
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }] },
+    "nsis": { "oneClick": true, "perMachine": false, "artifactName": "TPack-PACS-${version}-installation.${ext}" },
+    "portable": { "artifactName": "TPack-PACS-${version}-portable.${ext}" }
+  }
+}

@@ -18,6 +18,12 @@ import { TPackViewer } from './components/TPackViewer';
 import { CompressionStudio } from './components/CompressionStudio';
 import { CaseLibraryView } from './components/CaseLibraryView';
 
+declare global {
+  interface Window {
+    tpackDesktop?: { onOpenFile(cb: (file: { name: string; bytes: Uint8Array }) => void): void };
+  }
+}
+
 type AppMode = 'viewer' | 'library' | 'studio';
 
 export const App: React.FC = () => {
@@ -31,6 +37,8 @@ export const App: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [libraryRefreshKey, setLibraryRefreshKey] = useState<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // Un fichier demandé explicitement passe avant le dernier cas de la bibliothèque.
+  const openedFromDesktop = useRef(false);
 
   const handleLoadNewArchive = useCallback((newArchive: LoadedTPackArchive) => {
     setErrorMsg(null);
@@ -74,7 +82,7 @@ export const App: React.FC = () => {
           try {
             setIsLoading(true);
             const loaded = await loadTPackFromBuffer(stored[0].tpackBytes, true);
-            if (!cancelled) {
+            if (!cancelled && !openedFromDesktop.current) {
               handleLoadNewArchive(loaded);
             }
           } catch {
@@ -146,6 +154,21 @@ export const App: React.FC = () => {
       window.parent.postMessage({ type: 'TPACK_EMBED_READY' }, '*');
     }
     return () => window.removeEventListener('message', handleMessage);
+  }, [handleLoadNewArchive]);
+
+  // Application de bureau : fichier ouvert par double-clic ou « Ouvrir avec »
+  useEffect(() => {
+    window.tpackDesktop?.onOpenFile(async ({ bytes }) => {
+      openedFromDesktop.current = true;
+      setIsLoading(true);
+      try {
+        handleLoadNewArchive(await loadTPackFromBuffer(bytes, true));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Fichier illisible');
+      } finally {
+        setIsLoading(false);
+      }
+    });
   }, [handleLoadNewArchive]);
 
   // Empêche le navigateur sur ordinateur de zoomer sur la page entière lors d'un pincement au trackpad
