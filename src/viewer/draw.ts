@@ -9,6 +9,18 @@ export interface PixelBuffer {
   H: number;
 }
 
+let table: { key: string; lut: Uint32Array } | null = null;
+/** Table de gris pour toutes les valeurs Int16, refaite seulement quand la fenêtre change. */
+function lut16(wl: { c: number; w: number }, invert: boolean, map: (v: number) => number): Uint32Array {
+  const key = `${wl.c}|${wl.w}|${invert}`;
+  if (table?.key !== key) {
+    const lut = table?.lut ?? new Uint32Array(65536);
+    for (let i = 0; i < 65536; i++) lut[i] = 0xff000000 | (map(i - 32768) * 0x010101);
+    table = { key, lut };
+  }
+  return table!.lut;
+}
+
 export function paintPixels(
   canvas: HTMLCanvasElement,
   buf: PixelBuffer,
@@ -43,7 +55,8 @@ export function paintPixels(
     for (let i = 0; i < 256; i++) lut[i] = 0xff000000 | (map(i) * 0x010101);
     for (let i = 0; i < d.length; i++) out[i] = lut[d[i]];
   } else {
-    for (let i = 0; i < d.length; i++) out[i] = 0xff000000 | (map(d[i]) * 0x010101);
+    const lut = lut16(wl, invert, map);
+    for (let i = 0; i < d.length; i++) out[i] = lut[d[i] + 32768];
   }
   ctx.putImageData(img, 0, 0);
 }

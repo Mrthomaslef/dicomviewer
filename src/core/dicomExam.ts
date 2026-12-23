@@ -2,7 +2,8 @@ import { unzipSync } from 'fflate';
 import { PedagogicalManifest, SeriesManifest } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice, UnsupportedCompression, parseDicomFile, parseDicomFiles } from './dicomReader';
 import { Frame, FrameStore, LoadedTPackArchive } from './tpackLoader';
-import { writeTPack } from './tpackBuilder';
+import { jobOf, readInt16, toGray } from './sliceEncoder';
+import { NamedJob, writeTPack } from './tpackWriter';
 
 type Progress = (ratio: number) => void;
 
@@ -46,11 +47,21 @@ class DicomFrameStore extends FrameStore {
   private async read(seriesId: string, idx: number): Promise<Int16Array | undefined> {
     const s = this.slices[seriesId]?.[idx];
     const { slope, intercept } = this.series[seriesId].hd!;
-    const px = s && (await parseDicomFile(s.file, { frame: s.frame }))?.physicalPixels;
-    if (!px) return undefined;
-    const out = new Int16Array(px.length);
-    for (let i = 0; i < px.length; i++) out[i] = Math.max(-32768, Math.min(32767, Math.round((px[i] - intercept) / slope)));
-    return out;
+    return s && readInt16(s.file, s.frame, slope, intercept);
+  }
+  /** Où lire chaque image, pour la conversion. */
+  jobs(): NamedJob[] {
+    return Object.values(this.series).flatMap((m) =>
+      this.slices[m.id].map((s, k) => {
+        const name = String(k).padStart(3, '0');
+        return {
+          job: jobOf(s.file, s.frame, m),
+          webp: `${m.availableWindows[0].folderPath}/${name}.webp`,
+          bin: `${m.hd!.folderPath}/${name}.bin`,
+          label: `Image ${k + 1} de « ${m.description} »`,
+        };
+      })
+    );
   }
   warm(seriesId: string, _win: string, idx: number) {
     return this.loadHd(seriesId, idx);
@@ -61,10 +72,7 @@ class DicomFrameStore extends FrameStore {
     const px = await this.loadHd(seriesId, idx);
     if (!px) return null;
     const w = m.availableWindows.find((x) => x.key === win) ?? m.availableWindows[0];
-    const k = (255 / w.windowWidth!) * m.hd!.slope;
-    const lo = (w.windowCenter! - w.windowWidth! / 2 - m.hd!.intercept) / m.hd!.slope;
-    const gray = new Uint8Array(px.length);
-    for (let i = 0; i < px.length; i++) gray[i] = Math.max(0, Math.min(255, (px[i] - lo) * k));
+    const gray = toGray(px, { ...m.hd!, windowCenter: w.windowCenter!, windowWidth: w.windowWidth! });
     return { width: m.width, height: m.height, gray };
   }
 }
@@ -84,6 +92,11 @@ function scaleOf(slices: ParsedDicomSlice[]): { slope: number; intercept: number
   const whole = slices.every((s) => Number.isInteger(s.rescaleSlope) && Number.isInteger(s.rescaleIntercept));
   // Scanner 16 bits : les densités utiles tiennent toujours dans un Int16.
   if (whole && lo >= -32768 && (hi <= 32767 || slices[0].modality === 'CT')) return { slope: 1, intercept: 0 };
+  // Même étalonnage partout : on garde les valeurs brutes, donc sans aucun arrondi.
+  const f = slices[0];
+  if (f.bitsStored <= 16 && f.photometricInterpretation !== 'RGB' && slices.every((s) => s.rescaleSlope === f.rescaleSlope && s.rescaleIntercept === f.rescaleIntercept)) {
+    return { slope: f.rescaleSlope, intercept: f.rescaleIntercept + (f.pixelRepresentation === 1 || f.bitsStored < 16 ? 0 : 32768 * f.rescaleSlope) };
+  }
   const slope = Math.max(1e-9, (hi - lo) / 65000);
   return { slope, intercept: lo + 32500 * slope };
 }
@@ -193,7 +206,8 @@ export async function readDicomExams(files: File[], together: boolean, onProgres
 }
 
 /** Fichier .tpack complet, avec les valeurs d'origine. */
-export const dicomToTPack = (exam: LoadedTPackArchive, onProgress?: Progress) => writeTPack(exam, onProgress);
+export const dicomToTPack = (exam: LoadedTPackArchive, onProgress?: Progress) =>
+  writeTPack(exam.manifest, (exam.frames as DicomFrameStore).jobs(), onProgress);
 
 const IGNORED = /^(DICOMDIR|LOCKFILE|VERSION|README.*|AUTORUN.*|Thumbs\.db|\..*)$/i;
 const NOT_IMAGES = /\.(txt|html?|xml|json|pdf|exe|dll|inf|ini|jar|css|js|png|jpe?g|gif|ico|docx?|bat|cfg|log)$/i;
@@ -202,8 +216,13 @@ const NOT_IMAGES = /\.(txt|html?|xml|json|pdf|exe|dll|inf|ini|jar|css|js|png|jpe
 export async function sortFiles(files: File[]): Promise<{ tpacks: File[]; dicoms: File[] }> {
   const tpacks: File[] = [];
   const dicoms: File[] = [];
-  for (const f of files) {
-    if (IGNORED.test(f.name) || NOT_IMAGES.test(f.name) || f.size < 200) continue;
+  const list = files.filter((f) => !IGNORED.test(f.name) && !NOT_IMAGES.test(f.name) && f.size >= 200);
+  const unnamed = list.filter((f) => !/\.(tpack|zip|dcm|dicom|ima)$/i.test(f.name));
+  const yes = new Set<File>();
+  for (let i = 0; i < unnamed.length; i += 32) {
+    await Promise.all(unnamed.slice(i, i + 32).map(async (f) => (await isDicom(f)) && yes.add(f)));
+  }
+  for (const f of list) {
     if (/\.tpack$/i.test(f.name)) tpacks.push(f);
     else if (/\.zip$/i.test(f.name)) {
       const inside = unzipSync(new Uint8Array(await f.arrayBuffer()));
@@ -214,7 +233,7 @@ export async function sortFiles(files: File[]): Promise<{ tpacks: File[]; dicoms
           if (name && !IGNORED.test(name) && !NOT_IMAGES.test(name) && bytes.length > 200) dicoms.push(new File([bytes as BlobPart], name));
         }
       }
-    } else if (/\.(dcm|dicom|ima)$/i.test(f.name) || (await isDicom(f))) dicoms.push(f);
+    } else if (/\.(dcm|dicom|ima)$/i.test(f.name) || yes.has(f)) dicoms.push(f);
   }
   return { tpacks, dicoms };
 }

@@ -9,7 +9,7 @@ import { LoadedTPackArchive } from '../core/tpackLoader';
 import { SeriesManifest } from '../types/manifest';
 import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
 import { Graphic, MprState, PackModel, Tool, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
-import { Volume, buildVolume } from '../viewer/volume';
+import { Volume, buildVolume, inside } from '../viewer/volume';
 import { Controller, Viewport, space } from '../viewer/Viewport';
 import { ActionId, Bindings, comboOf, defaultBindings, loadBindings, prettyCombo, saveBindings } from '../viewer/shortcuts';
 import { presetsOf, savePreset, domainOf } from '../viewer/window';
@@ -116,7 +116,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
     setViewsState(next);
   }, []);
   const history = useRef<{ undo: Graphic[][]; redo: Graphic[][] }>({ undo: [], redo: [] });
-  const anchors = useRef<number[]>([]);
+  const anchors = useRef<View[]>([]);
 
   const toastTimer = useRef(0);
   const say = useCallback((text: string) => {
@@ -138,45 +138,142 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
     },
     [volKey]
   );
+  /** Volumes attendus par l'utilisateur ; les autres se préparent en silence, sans gêner. */
+  const wanted = useRef(new Set<string>());
+  const gone = useRef(false);
+  const weight = (id: string) => {
+    const m = model.manifest(id);
+    return m.width * m.height * m.sliceCount * (archive.frames.hasHd(id) ? 2 : 1);
+  };
+  // Téléphone et tablette : mémoire limitée, seul l'essentiel est préparé.
+  const volumeRoom = archive.frames.budget * (archive.frames.budget < 2e8 ? 0.6 : 1.5);
   const ensureVolume = useCallback(
-    async (seriesId: string, windowKey: string): Promise<Volume | null> => {
+    async (seriesId: string, windowKey: string, quiet = false): Promise<Volume | null> => {
       const key = volKey({ seriesId, windowKey });
       const known = volumes.current.get(key);
-      if (known) return known;
+      if (known && !(known instanceof Promise)) return known;
       const geo = model.geometry(seriesId);
       if (!geo?.step) return null;
-      const job = buildVolume(archive, seriesId, windowKey, geo, (r) => setProgress((p) => ({ ...p, [key]: r })));
-      volumes.current.set(key, job);
-      setProgress((p) => ({ ...p, [key]: 0 }));
-      try {
-        const vol = await job;
+      if (!quiet) {
+        wanted.current.add(key);
+        setProgress((p) => ({ ...p, [key]: 0 }));
+      }
+      const work = async (): Promise<Volume | null> => {
+        const vol = await buildVolume(
+          archive, seriesId, windowKey, geo,
+          (r) => wanted.current.has(key) && setProgress((p) => ({ ...p, [key]: r })),
+          async () => {
+            do {
+              if (gone.current) throw new Error('Examen fermé');
+              if (wanted.current.has(key)) await new Promise((r) => setTimeout(r));
+              else await new Promise<void>((r) => ('requestIdleCallback' in window ? window.requestIdleCallback(() => r(), { timeout: 250 }) : setTimeout(r, 30)));
+            } while (wanted.current.size > 0 && !wanted.current.has(key));
+          },
+          () => (wanted.current.has(key) ? 30 : 8)
+        );
         volumes.current.set(key, vol);
-        // Garde au plus trois volumes, sans jeter ceux qui sont affichés.
-        const used = new Set(st.current.views.filter((v) => v.mpr).map(volKey));
-        for (const k of volumes.current.keys()) {
-          if (volumes.current.size <= 3) break;
-          if (k !== key && !used.has(k)) volumes.current.delete(k);
+        // Libère les plus anciens au-delà de la mémoire prévue, sans jeter ceux qui sont affichés.
+        const used = new Set(st.current.views.map(volKey));
+        const size = () => [...volumes.current.values()].reduce((n, x) => n + (x instanceof Promise ? 0 : x.data.byteLength), 0);
+        for (const [k, x] of [...volumes.current]) {
+          if (size() <= volumeRoom) break;
+          if (k !== key && !used.has(k) && !(x instanceof Promise)) volumes.current.delete(k);
         }
         return vol;
+      };
+      const job = (known as Promise<Volume> | undefined) ?? (work() as Promise<Volume>);
+      if (!known) volumes.current.set(key, job);
+      try {
+        return await job;
       } catch {
-        volumes.current.delete(key);
-        say('Reconstruction impossible');
+        if (volumes.current.get(key) === job) volumes.current.delete(key);
+        if (!quiet) say('Reconstruction impossible');
         return null;
       } finally {
-        setProgress(({ [key]: _done, ...rest }) => rest);
+        if (!quiet) {
+          wanted.current.delete(key);
+          setProgress(({ [key]: _done, ...rest }) => rest);
+        }
         bump((n) => n + 1);
       }
     },
-    [archive, model, say, volKey]
+    [archive, model, say, volKey, volumeRoom]
   );
+  // Prépare les plans d'avance : fenêtre active, autres fenêtres, puis le reste de l'examen s'il y a la place.
+  const shownKeys = views.map((v) => `${v.seriesId}|${v.windowKey}`).join('\n');
+  useEffect(() => {
+    let stop = false;
+    void (async () => {
+      const vs = st.current.views;
+      const first = vs[st.current.active];
+      const list = [first, ...vs, ...series.map((x) => newView(x))].filter((v) => v && !model.whyNoVolume(v.seriesId));
+      const seen = new Set<string>();
+      let total = 0;
+      for (const v of list) {
+        const key = volKey(v);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        total += Math.min(weight(v.seriesId), archive.frames.budget * 0.45);
+        if (total > volumeRoom) return;
+        await ensureVolume(v.seriesId, v.windowKey, true);
+        if (stop) return;
+      }
+    })();
+    return () => {
+      stop = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shownKeys, active, ensureVolume]);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+    };
+  }, []);
 
   /* ---------- Synchronisation ---------- */
+  const nearest = (z: number[], target: number) => {
+    let best = 0;
+    for (let i = 1; i < z.length; i++) if (Math.abs(z[i] - target) < Math.abs(z[best] - target)) best = i;
+    return best;
+  };
+  const centerOf = useCallback(
+    (v: View): Vec3 => {
+      const geo = model.geometry(v.seriesId)!;
+      const s = model.manifest(v.seriesId);
+      return add(add(geo.positions[v.slice], geo.u, ((s.width - 1) / 2) * geo.sx), geo.v, ((s.height - 1) / 2) * geo.sy);
+    },
+    [model]
+  );
+  const sliceAt = useCallback(
+    (id: string, p: Vec3): number => {
+      const geo = model.geometry(id)!;
+      const s = model.manifest(id);
+      const mid = add(mul(geo.u, ((s.width - 1) / 2) * geo.sx), geo.v, ((s.height - 1) / 2) * geo.sy);
+      const n = unit(cross(geo.u, geo.v));
+      return nearest(geo.positions.map((q) => dot(add(q, mid), n)), dot(p, n));
+    },
+    [model]
+  );
+  const normalOf = useCallback(
+    (v: View): Vec3 => {
+      const g = v.mpr ?? model.geometry(v.seriesId)!;
+      return unit(cross(g.u, g.v));
+    },
+    [model]
+  );
+  const pointOf = useCallback((v: View): Vec3 => v.mpr?.center ?? centerOf(v), [centerOf]);
   /** Comment la fenêtre j suit la fenêtre i. */
   const linkKind = useCallback(
     (a: View, b: View): '3D' | 'mm' | 'n°' | null => {
-      if (a.mpr || b.mpr) return null;
       const ga = model.geometry(a.seriesId);
       const gb = model.geometry(b.seriesId);
+      if (a.mpr || b.mpr) {
+        // Le MPR 3 plans a sa propre synchronisation.
+        if (!ga || !gb || [a, b].some((v) => v.mpr && v.mpr.role !== 'free')) return null;
+        if (Math.abs(dot(normalOf(a), normalOf(b))) < 0.9) return null;
+        return ga.oriented && gb.oriented && ga.space === gb.space ? '3D' : 'mm';
+      }
       if (ga?.oriented && gb?.oriented && ga.space === gb.space) {
         return Math.abs(dot(unit(cross(ga.u, ga.v)), unit(cross(gb.u, gb.v)))) > 0.9 ? '3D' : null;
       }
@@ -185,13 +282,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       if (pa && pb && pa !== pb) return null;
       return model.hasRealZ(a.seriesId) && model.hasRealZ(b.seriesId) ? 'mm' : 'n°';
     },
-    [model]
+    [model, normalOf]
   );
-  const nearest = (z: number[], target: number) => {
-    let best = 0;
-    for (let i = 1; i < z.length; i++) if (Math.abs(z[i] - target) < Math.abs(z[best] - target)) best = i;
-    return best;
-  };
   const zOf = useCallback((id: string) => model.manifest(id).slices.map((x) => x.zPosition), [model]);
   const follow = useCallback(
     (a: View, ai: number, slice: number, b: View, bi: number): number => {
@@ -208,8 +300,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         const half = dot(add(mul(gb.u, (sb.width * gb.sx) / 2), gb.v, (sb.height * gb.sy) / 2), n);
         return nearest(gb.positions.map((p) => dot(p, n) + half), dot(mid, n));
       }
-      const a0 = anchors.current[ai] ?? a.slice;
-      const b0 = anchors.current[bi] ?? b.slice;
+      const a0 = anchors.current[ai]?.slice ?? a.slice;
+      const b0 = anchors.current[bi]?.slice ?? b.slice;
       if (kind === 'mm') {
         const za = zOf(a.seriesId);
         const zb = zOf(b.seriesId);
@@ -219,13 +311,30 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
     },
     [linkKind, model, zOf]
   );
+  /** Vue b déplacée comme a, quand l'une des deux est un plan recalculé. */
+  const followPlane = useCallback(
+    (a: View, ai: number, b: View, bi: number): View => {
+      const kind = linkKind(a, b);
+      if (!kind) return b;
+      const n = normalOf(b);
+      const from = pointOf(b);
+      const target =
+        kind === '3D' ? pointOf(a) : add(pointOf(anchors.current[bi] ?? b), sub(pointOf(a), pointOf(anchors.current[ai] ?? a)));
+      if (!b.mpr) return { ...b, slice: sliceAt(b.seriesId, target) };
+      const vol = volumeOf(b);
+      const c = add(from, n, dot(sub(target, from), n));
+      return { ...b, mpr: { ...b.mpr, center: vol ? inside(vol, c) : c } };
+    },
+    [linkKind, normalOf, pointOf, sliceAt, volumeOf]
+  );
   const anchor = useCallback(() => {
-    anchors.current = st.current.views.map((v) => v.slice);
+    anchors.current = st.current.views;
   }, []);
   /** Point de départ commun quand deux séries voisines couvrent les mêmes positions. */
   const alignTo = useCallback(
     (a: View, b: View): number => {
       const kind = linkKind(a, b);
+      if (a.mpr) return kind === '3D' ? sliceAt(b.seriesId, a.mpr.center) : b.slice;
       if (kind === '3D') return follow(a, -1, a.slice, b, -1);
       if (kind === 'mm' && model.manifest(a.seriesId).modality === model.manifest(b.seriesId).modality) {
         const zb = zOf(b.seriesId);
@@ -234,7 +343,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       }
       return b.slice;
     },
-    [follow, linkKind, model, zOf]
+    [follow, linkKind, model, sliceAt, zOf]
   );
 
   /* ---------- Contrôleur commun aux fenêtres ---------- */
@@ -249,22 +358,25 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       const target = Math.max(0, Math.min(model.manifest(a.seriesId).sliceCount - 1, slice));
       if (target === a.slice) return;
       const sync = st.current.linked && !solo;
-      setViews(vs.map((v, j) => (j === i ? { ...v, slice: target } : sync ? { ...v, slice: follow(a, i, target, v, j) } : v)));
+      const moved = { ...a, slice: target };
+      setViews(
+        vs.map((v, j) => (j === i ? moved : !sync ? v : v.mpr ? followPlane(moved, i, v, j) : { ...v, slice: follow(a, i, target, v, j) }))
+      );
       if (st.current.linked && solo) anchor();
     };
-    const moveCenter = (i: number, d: Vec3) => {
+    const moveCenter = (i: number, d: Vec3, solo = false) => {
       const v = cur()[i];
       const vol = v && volumeOf(v);
       if (!v?.mpr || !vol) return;
-      let c = add(v.mpr.center, d);
-      // Le point reste dans le volume.
-      const vox = [0, 1, 2].map((k) => dot(vol.inv[k], sub(c, vol.center)));
-      const half = [vol.nx / 2, vol.ny / 2, vol.nz / 2];
-      if (vox.some((x, k) => Math.abs(x) > half[k])) {
-        const k = Math.min(...vox.map((x, q) => (Math.abs(x) > half[q] ? half[q] / Math.abs(x) : 1)));
-        c = add(vol.center, sub(c, vol.center), k);
-      }
-      setViews(cur().map((x, j) => (x.mpr && (j === i || (inGroup(v) && inGroup(x))) ? { ...x, mpr: { ...x.mpr, center: c } } : x)));
+      const center = inside(vol, add(v.mpr.center, d));
+      const moved: View = { ...v, mpr: { ...v.mpr, center } };
+      const sync = st.current.linked && !solo;
+      setViews(
+        cur().map((x, j) =>
+          j === i ? moved : x.mpr && inGroup(v) && inGroup(x) ? { ...x, mpr: { ...x.mpr, center } } : sync ? followPlane(moved, i, x, j) : x
+        )
+      );
+      if (st.current.linked && solo) anchor();
     };
     const promote = (i: number) => {
       if (i > 0) {
@@ -310,7 +422,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         const vol = volumeOf(v);
         if (v.mpr && vol) {
           const n = unit(cross(v.mpr.u, v.mpr.v));
-          moveCenter(i, mul(n, delta * Math.max(vol.fine, Math.min(1, vol.gap))));
+          moveCenter(i, mul(n, delta * Math.max(vol.fine, Math.min(1, vol.gap))), solo);
         } else goTo(i, v.slice + delta, solo);
       },
       panBy: (i, dx, dy) => {
@@ -372,7 +484,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         }),
       ask: setAsk,
     };
-  }, [anchor, follow, linkKind, model, setViews, volumeOf]);
+  }, [anchor, follow, followPlane, linkKind, model, setViews, volumeOf]);
 
   /* ---------- Onglets ---------- */
   const place = useCallback(
@@ -481,24 +593,6 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   );
 
   /* ---------- MPR et MIP ---------- */
-  const centerOf = useCallback(
-    (v: View): Vec3 => {
-      const geo = model.geometry(v.seriesId)!;
-      const s = model.manifest(v.seriesId);
-      return add(add(geo.positions[v.slice], geo.u, ((s.width - 1) / 2) * geo.sx), geo.v, ((s.height - 1) / 2) * geo.sy);
-    },
-    [model]
-  );
-  const sliceAt = useCallback(
-    (id: string, p: Vec3): number => {
-      const geo = model.geometry(id)!;
-      const s = model.manifest(id);
-      const mid = add(mul(geo.u, ((s.width - 1) / 2) * geo.sx), geo.v, ((s.height - 1) / 2) * geo.sy);
-      const n = unit(cross(geo.u, geo.v));
-      return nearest(geo.positions.map((q) => dot(add(q, mid), n)), dot(p, n));
-    },
-    [model]
-  );
   const warnVolume = useCallback(
     (vol: Volume, holes?: boolean) => {
       if (holes) say('Coupes manquantes : ces zones restent noires');
@@ -585,26 +679,51 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
         ctl.promote(pane);
         return;
       }
-      const s = model.manifest(v.seriesId);
-      const native = model.plane(v.seriesId) ?? (s.modality === 'CT' ? 'ax' : null);
       const square: Partial<View> = { zoom: 1, panX: 0, panY: 0, rot: 0, flipH: false, flipV: false };
-      const why = native ? model.whyNoVolume(v.seriesId) : 'Plan d’acquisition inconnu';
-      if (native === role) {
-        if (v.mpr) ctl.patch(i, { ...square, mpr: null, slice: sliceAt(v.seriesId, v.mpr.center) });
-        setTool((t) => (t === 'swivel' ? 'pointer' : t));
-        return;
-      }
+      const nativeOf = (x: View) => model.plane(x.seriesId) ?? (model.manifest(x.seriesId).modality === 'CT' ? 'ax' : null);
+      const refusal = (x: View) =>
+        nativeOf(x) === role ? null : nativeOf(x) ? model.whyNoVolume(x.seriesId) : 'Plan d’acquisition inconnu';
+      const why = refusal(v);
       if (why) return say(`${PLANE_LABEL[role]} indisponible · ${why}`);
+      // Les fenêtres liées à celle-ci changent de plan avec elle.
+      const all = st.current.views.map((x, j) => ({ x, j })).filter(({ x, j }) => j === i || (st.current.linked && linkKind(v, x)));
+      const group = all.filter(({ x }) => !refusal(x));
       const tab = st.current.tabId;
-      const vol = await ensureVolume(v.seriesId, v.windowKey);
-      const now = st.current.views[i];
-      if (!vol || ticket !== planeTicket.current || tab !== st.current.tabId || !now || now.seriesId !== v.seriesId) return;
-      ctl.patch(i, { ...square, mpr: { role: 'free', center: now.mpr?.center ?? centerOf(now), ...PLANE_AXES[role] } });
-      setCine((c) => (c === i ? null : c));
+      const vols = new Map<number, Volume | null>();
+      const missing = group.filter(({ x }) => nativeOf(x) !== role);
+      const ready = missing.map(({ x }) => volumes.current.get(volKey(x)));
+      // Volumes déjà prêts : le plan change dans l'instant, sans passer par une attente.
+      if (ready.every((q) => q && !(q instanceof Promise))) missing.forEach(({ j }, q) => vols.set(j, ready[q] as Volume));
+      else {
+        const got = await Promise.all(missing.map(({ x }) => ensureVolume(x.seriesId, x.windowKey)));
+        missing.forEach(({ j }, q) => vols.set(j, got[q]));
+        if (ticket !== planeTicket.current || tab !== st.current.tabId) return;
+      }
+      const lead = st.current.views[i];
+      if (!lead || lead.seriesId !== v.seriesId) return;
+      const point = pointOf(lead);
+      const space = model.geometry(lead.seriesId);
+      const changed = new Set(group.map(({ j }) => j));
+      setViews(
+        st.current.views.map((x, j) => {
+          if (!changed.has(j) || x.seriesId !== group.find((q) => q.j === j)!.x.seriesId) return x;
+          const g = model.geometry(x.seriesId);
+          // Même repère : exactement le même point dans les deux examens. Sinon, chacune garde le sien.
+          const same = j !== i && g?.oriented && space?.oriented && g.space === space.space;
+          if (nativeOf(x) === role) return x.mpr || same ? { ...x, ...square, mpr: null, slice: g ? sliceAt(x.seriesId, same ? point : pointOf(x)) : x.slice } : x;
+          const vol = vols.get(j);
+          if (!vol) return x;
+          return { ...x, ...square, mpr: { role: 'free', center: inside(vol, same ? point : pointOf(x)), ...PLANE_AXES[role] } };
+        })
+      );
+      anchor();
+      setCine((c) => (c !== null && changed.has(c) ? null : c));
       setTool((t) => (t === 'swivel' ? 'pointer' : t));
-      if (!now.mpr) warnVolume(vol, model.geometry(v.seriesId)?.holes);
+      const stuck = all.find(({ x }) => refusal(x));
+      if (stuck) say(`${PLANE_LABEL[role]} indisponible sur ${model.manifest(stuck.x.seriesId).description} · ${refusal(stuck.x)}`);
+      else if (!v.mpr && vols.get(i)) warnVolume(vols.get(i)!, space?.holes);
     },
-    [centerOf, ctl, ensureVolume, model, say, sliceAt, warnVolume]
+    [anchor, ctl, ensureVolume, linkKind, model, pointOf, say, setViews, sliceAt, volKey, warnVolume]
   );
 
   const setSlab = useCallback(
@@ -724,10 +843,13 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
       say('Plans différents : seules les lignes de repère sont utilisables');
       return;
     }
-    setViews(vs.map((v, j) => (j === st.current.active ? v : { ...v, slice: alignTo(a, v) })));
+    anchor();
+    setViews(
+      vs.map((v, j) => (j === st.current.active ? v : v.mpr ? (linkKind(a, v) === '3D' ? followPlane(a, st.current.active, v, j) : v) : { ...v, slice: alignTo(a, v) }))
+    );
     anchor();
     setLinked(true);
-  }, [alignTo, anchor, goTab, linkKind, say, setLayout, setViews]);
+  }, [alignTo, anchor, followPlane, goTab, linkKind, say, setLayout, setViews]);
 
   const oneToOne = useCallback(() => {
     const i = st.current.active;

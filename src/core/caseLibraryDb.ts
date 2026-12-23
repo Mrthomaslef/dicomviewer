@@ -82,7 +82,7 @@ async function run<T>(stores: string[], mode: IDBTransactionMode, work: (tx: IDB
 }
 
 /** Vignette : coupe du milieu de la première série qui en a plusieurs. */
-async function makeThumb(archive: LoadedTPackArchive): Promise<string | undefined> {
+export async function makeThumb(archive: LoadedTPackArchive): Promise<string | undefined> {
   const list = archive.manifest.series;
   const s = list.find((x) => x.sliceCount > 3) ?? list[0];
   const f = await archive.frames.load(s.id, s.availableWindows[0].key, Math.floor(s.sliceCount / 2));
@@ -106,13 +106,13 @@ async function makeThumb(archive: LoadedTPackArchive): Promise<string | undefine
   return out.toDataURL('image/jpeg', 0.8);
 }
 
-export async function saveCaseToIndexedDB(item: StoredPedagogicalCase): Promise<void> {
+export async function saveCaseToIndexedDB(item: StoredPedagogicalCase, opened?: LoadedTPackArchive): Promise<void> {
   const { tpackBytes, ...card } = item;
   const before = await run<StoredPedagogicalCase | undefined>([CASES], 'readonly', (tx) => tx.objectStore(CASES).get(item.id));
   if (tpackBytes) {
-    const archive = await loadTPackFromBuffer(tpackBytes);
+    const archive = opened ?? (await loadTPackFromBuffer(tpackBytes));
     card.thumb = await makeThumb(archive).catch(() => undefined);
-    archive.frames.dispose();
+    if (!opened) archive.frames.dispose();
   }
   // Un examen réimporté garde son dossier et son nom.
   const folder = before?.folder ?? card.folder;
@@ -129,10 +129,12 @@ export async function importTPack(
   fileName: string,
   origin: 'local' | 'drive',
   folder?: string,
-  format: 'dicom' | 'tpack' = 'tpack'
+  format: 'dicom' | 'tpack' = 'tpack',
+  /** Même examen déjà ouvert : évite de relire le fichier. */
+  opened?: LoadedTPackArchive
 ): Promise<StoredPedagogicalCase> {
-  const { manifest: m, frames } = await loadTPackFromBuffer(bytes);
-  frames.dispose();
+  const exam = opened ?? (await loadTPackFromBuffer(bytes));
+  const m = exam.manifest;
   const base = fileName.replace(/\.(tpack|zip)$/i, '');
   const parts = (m.caseId || base).split('-');
   const region = parts.length >= 4 && ['CT', 'MR', 'RX'].includes(parts[0].toUpperCase()) ? parts[1].replace(/_/g, ' ') : '';
@@ -154,7 +156,7 @@ export async function importTPack(
     tpackBytes: bytes,
     manifest: m,
   };
-  await saveCaseToIndexedDB(item);
+  await saveCaseToIndexedDB(item, exam).finally(() => opened ?? exam.frames.dispose());
   return item;
 }
 

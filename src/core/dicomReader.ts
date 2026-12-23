@@ -260,10 +260,11 @@ async function decodeEncapsulatedFrame(
     raw = info.bitsAllocated <= 8 ? new Uint8Array(out) : new Uint16Array(out);
   } else if (info.syntax === '1.2.840.10008.1.2.4.50') {
     const bmp = await createImageBitmap(new Blob([bytes.slice() as BlobPart], { type: 'image/jpeg' }));
-    const canvas = document.createElement('canvas');
+    // La conversion se fait hors de la page, où `document` n'existe pas.
+    const canvas = typeof document === 'undefined' ? new OffscreenCanvas(columns, rows) : document.createElement('canvas');
     canvas.width = columns;
     canvas.height = rows;
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
     ctx.drawImage(bmp, 0, 0, columns, rows);
     bmp.close();
     const d = ctx.getImageData(0, 0, columns, rows).data;

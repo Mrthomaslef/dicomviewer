@@ -144,8 +144,12 @@ export class FrameStore {
   }
 
   /** Prépare une coupe voisine de celle affichée. */
-  warm(seriesId: string, win: string, idx: number): Promise<unknown> {
-    return this.load(seriesId, win, idx);
+  async warm(seriesId: string, win: string, idx: number): Promise<unknown> {
+    if (!this.hasHd(seriesId)) return this.load(seriesId, win, idx);
+    if (this.hdCache.has(`${seriesId}|${idx}`)) return;
+    // Décodage sur place : on rend la main entre deux coupes pour que le défilement reste fluide.
+    await new Promise((r) => setTimeout(r));
+    if (!this.hd(seriesId, idx)) return this.load(seriesId, win, idx);
   }
 
   /** Image définitivement illisible : à dire, au lieu de laisser la précédente à l'écran. */

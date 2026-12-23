@@ -25,7 +25,11 @@ export async function buildVolume(
   seriesId: string,
   windowKey: string,
   geo: SeriesGeometry,
-  onProgress: (ratio: number) => void
+  onProgress: (ratio: number) => void,
+  /** Rend la main à l'affichage. Plus long quand le volume se prépare en arrière-plan. */
+  pause: () => Promise<void>,
+  /** Durée de calcul entre deux pauses (ms). */
+  burst: () => number
 ): Promise<Volume> {
   const s = archive.seriesMap[seriesId].manifest;
   const { index, t, base } = geo.stack!;
@@ -79,9 +83,9 @@ export async function buildVolume(
       for (let i = 0; i < plane; i++) data[o + i] = Math.round(low[i] + (high[i] - low[i]) * w);
     } else blank.push(k);
     if (hd) for (let i = 0; i < plane; i += 7) if (low[i] < min) min = low[i];
-    if (performance.now() - last > 30) {
+    if (performance.now() - last > burst()) {
       onProgress((k + 1) / nz);
-      await new Promise((r) => setTimeout(r));
+      await pause();
       last = performance.now();
     }
   }
@@ -100,6 +104,14 @@ export async function buildVolume(
       for (const k of [-0.5, nz - 0.5]) corners.push(add(add(add(origin, a, i), b, j), c, k));
   const center = mul(corners.reduce((p, q) => add(p, q), [0, 0, 0] as Vec3), 1 / 8);
   return { nx, ny, nz, data, min, origin, center, inv, corners, fine: Math.min(sx, sy, len(c)), gap: len(c) };
+}
+
+/** Ramène un point dans le volume. */
+export function inside(vol: Volume, c: Vec3): Vec3 {
+  const half = [vol.nx / 2, vol.ny / 2, vol.nz / 2];
+  const vox = [0, 1, 2].map((k) => Math.abs(dot(vol.inv[k], sub(c, vol.center))));
+  const k = Math.min(1, ...vox.map((x, q) => (x > half[q] ? half[q] / x : 1)));
+  return k === 1 ? c : add(vol.center, sub(c, vol.center), k);
 }
 
 /** Plan image en mm : O = coin haut-gauche, u/v unitaires, ps = mm par pixel. */
@@ -131,8 +143,16 @@ export function planeThrough(vol: Volume, point: Vec3, uIn: Vec3, vIn: Vec3): Im
   return { O: add(add(onPlane, u, (-W * ps) / 2), v, (-H * ps) / 2), u, v, n, ps, W, H };
 }
 
+let nsPerSample = 12;
+/** Réduction nécessaire pour qu'un geste reste fluide : aucune pour une coupe simple sur un ordinateur courant. */
+export function shrinkFor(vol: Volume, p: ImagePlane, mode: SlabMode, slabMm: number): number {
+  const samples = p.W * p.H * (mode === 'none' ? 1 : slabMm / (Math.max(vol.fine, slabMm / 60) * 1.6) + 1);
+  return Math.max(1, Math.min(2.5, Math.sqrt((samples * nsPerSample) / 28e6)));
+}
+
 /** Rééchantillonne le volume. `shrink` réduit la définition pendant un geste pour rester fluide. */
-export function reslice(vol: Volume, p: ImagePlane, mode: SlabMode, slabMm: number, shrink: number) {
+export function reslice(vol: Volume, p: ImagePlane, mode: SlabMode, slabMm: number, shrink: number, moving = false) {
+  const begin = performance.now();
   const W = Math.max(4, Math.round(p.W / shrink));
   const H = Math.max(4, Math.round(p.H / shrink));
   const stepX = (p.W * p.ps) / W;
@@ -142,7 +162,7 @@ export function reslice(vol: Volume, p: ImagePlane, mode: SlabMode, slabMm: numb
   const toVox = (d: Vec3): Vec3 => [dot(inv[0], d), dot(inv[1], d), dot(inv[2], d)];
   const du = toVox(mul(p.u, stepX));
   const dv = toVox(mul(p.v, stepY));
-  const sampleGap = Math.max(vol.fine, slabMm / 60) * (shrink > 1 ? 1.6 : 1);
+  const sampleGap = Math.max(vol.fine, slabMm / 60) * (moving ? 1.6 : 1);
   const count = mode === 'none' ? 1 : Math.max(1, Math.round(slabMm / sampleGap) + 1);
   const dn = toVox(mul(p.n, count > 1 ? slabMm / (count - 1) : 0));
   const start = toVox(
@@ -190,5 +210,7 @@ export function reslice(vol: Volume, p: ImagePlane, mode: SlabMode, slabMm: numb
       out[y * W + x] = hits === 0 ? min : Math.round(mode === 'avg' ? acc / hits : acc);
     }
   }
+  // La vitesse réelle de l'appareil règle la définition du geste suivant.
+  if (W * H > 50_000) nsPerSample += (((performance.now() - begin) * 1e6) / (W * H * count) - nsPerSample) * 0.3;
   return { data: out, W, H };
 }

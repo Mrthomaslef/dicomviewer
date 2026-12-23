@@ -7,7 +7,7 @@ import {
   WindowPresetConfig,
 } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice } from './dicomReader';
-import type { LoadedTPackArchive } from './tpackLoader';
+import { deltaBytes } from './sliceEncoder';
 import type { WorkerEncodeRequest, WorkerEncodeResponse } from './webpEncoder.worker';
 
 export interface StudioSeriesBuildOptions {
@@ -142,21 +142,8 @@ function resample(src: Float32Array, w: number, h: number, W: number, H: number)
 }
 
 /** Encode en deltas horizontaux, octets bas puis hauts, compressés. Inverse de decodeI16Delta. */
-export function encodeI16Delta(px: Int16Array, width: number, height: number): Uint8Array {
-  const n = width * height;
-  const b = new Uint8Array(n * 2);
-  for (let y = 0; y < height; y++) {
-    let prev = y > 0 ? px[(y - 1) * width] : 0;
-    for (let x = 0; x < width; x++) {
-      const i = y * width + x;
-      const d = px[i] - prev;
-      b[i] = d & 255;
-      b[n + i] = (d >> 8) & 255;
-      prev = px[i];
-    }
-  }
-  return deflateSync(b, { level: 6 });
-}
+export const encodeI16Delta = (px: Int16Array, width: number, height: number): Uint8Array =>
+  deflateSync(deltaBytes(px, width, height), { level: 6 });
 
 /** Échelle Int16 sans perte pour des entiers (UH, signal), sinon la plus fine possible. */
 function int16Scale(slices: ParsedDicomSlice[]): { slope: number; intercept: number } {
@@ -604,36 +591,4 @@ export async function buildTPackArchive(
 
   // Compression ZIP ultra-rapide en mémoire vive (level 0 pour les .webp déjà compressés, mais manifest compressé)
   return zipSync(zipFiles, { level: 1 });
-}
-
-/** Écrit un examen ouvert en .tpack : images 8 bits de la fenêtre d'origine et valeurs d'origine. */
-export async function writeTPack(exam: LoadedTPackArchive, onProgress?: (ratio: number) => void): Promise<Uint8Array> {
-  const files: Record<string, Uint8Array> = {};
-  const total = exam.manifest.series.reduce((n, s) => n + s.sliceCount, 0);
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d')!;
-  let done = 0;
-  for (const s of exam.manifest.series) {
-    canvas.width = s.width;
-    canvas.height = s.height;
-    const img = ctx.createImageData(s.width, s.height);
-    const w = s.availableWindows[0];
-    for (let k = 0; k < s.sliceCount; k++) {
-      const name = String(k).padStart(3, '0');
-      const [px, frame] = [await exam.frames.loadHd(s.id, k), await exam.frames.load(s.id, w.key, k)];
-      if (!px || !frame) throw new Error(`Image ${k + 1} de « ${s.description} » illisible`);
-      for (let i = 0, j = 0; i < frame.gray.length; i++, j += 4) {
-        img.data[j] = img.data[j + 1] = img.data[j + 2] = frame.gray[i];
-        img.data[j + 3] = 255;
-      }
-      ctx.putImageData(img, 0, 0);
-      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/webp', 0.8));
-      if (!blob) throw new Error('Image impossible à enregistrer');
-      files[`${w.folderPath}/${name}.webp`] = new Uint8Array(await blob.arrayBuffer());
-      files[`${s.hd!.folderPath}/${name}.bin`] = encodeI16Delta(px, s.width, s.height);
-      onProgress?.(++done / total);
-    }
-  }
-  files['manifest.json'] = strToU8(JSON.stringify(exam.manifest));
-  return zipSync(files, { level: 0 });
 }

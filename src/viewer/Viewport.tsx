@@ -6,7 +6,7 @@ import {
   Graphic, PackModel, ShownPlane, Tool, Transform, View, crossLine, graphicKey, isDrawTool, shownPlane,
 } from './model';
 import { PixelBuffer, drawAnnotation, drawGraphic, graphicLines, paintPixels } from './draw';
-import { Volume, reslice } from './volume';
+import { Volume, reslice, shrinkFor } from './volume';
 import { domainOf, toPhysical } from './window';
 
 export interface Controller {
@@ -122,15 +122,15 @@ export const Viewport = React.memo(function Viewport(props: Props) {
     let stop = false;
     (async () => {
       const f = archive.frames;
-      await f.warm(view.seriesId, view.windowKey, view.slice);
-      for (let d = 1; d < s.sliceCount && !stop; d++) {
-        if (d * 2 * s.width * s.height > f.budget * 0.6) break;
-        await Promise.all(
-          [view.slice + d, view.slice - d]
-            .filter((i) => i >= 0 && i < s.sliceCount)
-            .map((i) => f.warm(view.seriesId, view.windowKey, i))
-        );
-      }
+      const room = (f.budget * 0.3) / (s.width * s.height * (f.hasHd(view.seriesId) ? 2 : 1));
+      const next = Array.from({ length: s.sliceCount }, (_, i) => i)
+        .sort((a, b) => Math.abs(a - view.slice) - Math.abs(b - view.slice))
+        .slice(0, Math.max(3, room));
+      // Plusieurs lectures à la fois : un défilement rapide ne rattrape pas le chargement.
+      const reader = async () => {
+        while (next.length && !stop) await f.warm(view.seriesId, view.windowKey, next.shift()!);
+      };
+      await Promise.all(Array.from({ length: 6 }, reader));
     })();
     return () => {
       stop = true;
@@ -141,12 +141,15 @@ export const Viewport = React.memo(function Viewport(props: Props) {
   const pixels = (): { buf: PixelBuffer; rgba?: Uint8ClampedArray } | null => {
     const f = archive.frames;
     if (inMpr && plane.image && volume) {
-      const shrink = performance.now() < busyUntil.current ? (size.w * size.h > 500_000 ? 2.5 : 2) : 1;
       const p = plane.image;
-      const key = `mpr|${view.seriesId}|${view.windowKey}|${[...p.O, ...p.u, ...p.v].map((x) => x.toFixed(3))}|${view.slab}|${view.slabMm}|${shrink}`;
-      if (buffer.current?.key === key) return { buf: buffer.current };
-      const r = reslice(volume, p, view.slab, view.slabMm, shrink);
-      return { buf: { key, data: r.data, W: r.W, H: r.H } };
+      const moving = performance.now() < busyUntil.current;
+      const shrink = moving ? shrinkFor(volume, p, view.slab, view.slabMm) : 1;
+      const key = `mpr|${view.seriesId}|${view.windowKey}|${[...p.O, ...p.u, ...p.v].map((x) => x.toFixed(3))}|${view.slab}|${view.slabMm}`;
+      const final = shrink === 1 && !(moving && view.slab !== 'none');
+      // Une image déjà nette n'est pas recalculée quand le geste s'arrête.
+      if (buffer.current?.key === `${key}|net` || (moving && buffer.current?.key === key)) return { buf: buffer.current };
+      const r = reslice(volume, p, view.slab, view.slabMm, shrink, !final);
+      return { buf: { key: final ? `${key}|net` : key, data: r.data, W: r.W, H: r.H } };
     }
     if (view.slab === 'none') {
       const key = `s|${view.seriesId}|${domain.hd ? 'hd' : view.windowKey}|${view.slice}`;

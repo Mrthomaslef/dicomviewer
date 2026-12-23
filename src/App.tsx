@@ -15,7 +15,7 @@ import {
 } from './core/tpackLoader';
 import { listCasesFromIndexedDB, readCaseFile } from './core/caseLibraryDb';
 import { droppedFiles, readDicomExams, sortFiles } from './core/dicomExam';
-import { InstallButton, OpenButton, UpdateButton } from './components/DesktopApp';
+import { ImportBadge, InstallButton, OpenButton, UpdateButton } from './components/DesktopApp';
 import { TPackViewer } from './components/TPackViewer';
 import { CompressionStudio } from './components/CompressionStudio';
 import { CaseLibraryView } from './components/CaseLibraryView';
@@ -356,6 +356,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+        {mode !== 'library' && <ImportBadge onClick={() => setMode('library')} />}
         <UpdateButton archive={loadedArchive} />
         <InstallButton />
         <OpenButton onFiles={() => fileInputRef.current?.click()} onFolder={() => dirInputRef.current?.click()} />

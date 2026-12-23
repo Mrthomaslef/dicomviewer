@@ -4,7 +4,7 @@ import {
   Search, Trash2, Upload,
 } from 'lucide-react';
 import {
-  StoredPedagogicalCase, changeFolder, createFolder, deleteCases, ensureThumb, fetchPublicCatalogCases, importTPack,
+  StoredPedagogicalCase, changeFolder, createFolder, deleteCases, ensureThumb, fetchPublicCatalogCases,
   listCasesFromIndexedDB, listFolders, readCaseFile, updateCases,
 } from '../core/caseLibraryDb';
 import { LoadedTPackArchive, loadTPackFromBuffer } from '../core/tpackLoader';
@@ -12,7 +12,8 @@ import {
   FoundFile, getSavedDirectoryHandle, readLocalDirectory, loadSavedGoogleDriveConfig, supportsFileSystemAccessApi,
   syncFromGoogleDrive,
 } from '../core/storageConnectors';
-import { dicomToTPack, droppedFiles, readDicomExams, sortFiles } from '../core/dicomExam';
+import { droppedFiles } from '../core/dicomExam';
+import { importFiles, useImport } from '../core/importQueue';
 import { Floating } from '../viewer/panels';
 import '../viewer/viewer.css';
 import './library.css';
@@ -68,6 +69,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
   const [menu, setMenu] = useState<Menu | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const job = useImport();
   const [over, setOver] = useState<string | null>(null);
   const [source, setSource] = useState<FileSystemDirectoryHandle | null>(null);
   const files = useRef<HTMLInputElement>(null);
@@ -85,7 +87,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
   }, []);
   useEffect(() => {
     void refresh();
-  }, [refresh, refreshTrigger]);
+  }, [refresh, refreshTrigger, job.added]);
 
   const goTo = (p: Place) => {
     setPlaceState(p);
@@ -132,40 +134,9 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
     };
   }, [shown]);
 
-  const importAll = async (list: FoundFile[]) => {
-    const here = place.kind === 'folder' ? place.name : undefined;
-    const notes: string[] = [];
-    try {
-      setStatus('Lecture des fichiers…');
-      const folderOf = new Map(list.map((x) => [x.file, x.folder]));
-      const { tpacks, dicoms } = await sortFiles(list.map((x) => x.file));
-      let bad = 0;
-      for (let i = 0; i < tpacks.length; i++) {
-        const f = tpacks[i];
-        setStatus(`Import ${i + 1} sur ${tpacks.length}`);
-        await importTPack(new Uint8Array(await f.arrayBuffer()), f.name, 'local', folderOf.get(f) ?? here).catch(() => bad++);
-      }
-      if (bad) notes.push(`${plural(bad, 'fichier')} illisible${bad > 1 ? 's' : ''}`);
-      if (dicoms.length) {
-        const found = await readDicomExams(dicoms, false, (r) => setStatus(`Lecture ${Math.round(r * 100)} %`));
-        const known = new Set((await listCasesFromIndexedDB()).map((c) => c.id));
-        const fresh = found.filter((x) => !known.has(x.manifest.caseId));
-        for (let i = 0; i < fresh.length; i++) {
-          const bytes = await dicomToTPack(fresh[i], (r) =>
-            setStatus(`Import${fresh.length > 1 ? ` ${i + 1} sur ${fresh.length}` : ''} · ${Math.round(r * 100)} %`)
-          );
-          await importTPack(bytes, fresh[i].manifest.caseId, 'local', here, 'dicom');
-          fresh[i].frames.dispose();
-          await refresh();
-        }
-        if (!found.length) notes.push('Aucune image DICOM lisible');
-        else if (!fresh.length) notes.push('Déjà dans la bibliothèque');
-      } else if (!tpacks.length) notes.push('Aucun examen dans ces fichiers');
-    } catch (err) {
-      notes.push(err instanceof Error ? err.message : 'Import impossible');
-    }
-    await refresh();
-    setStatus(notes.join(' · ') || null);
+  const importAll = (list: FoundFile[]) => {
+    setStatus(null);
+    return importFiles(list, place.kind === 'folder' ? place.name : undefined);
   };
   const add = (list: File[]) => {
     if (!list.length) return Promise.resolve();
@@ -330,7 +301,12 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
           <button type="button" className="lib-primary" onClick={(e) => setMenu({ kind: 'import', ...at(e) })}><Upload />Importer</button>
         </header>
 
-        {status && <div className="lib-status" role="status">{status}</div>}
+        {(job.busy || status || job.text) && (
+          <div className="lib-status" role="status">
+            {job.busy ? job.text : status || job.text}
+            {job.busy && <progress value={job.ratio} aria-label="Import" />}
+          </div>
+        )}
         {selected.size > 0 && (
           <div className="lib-select">
             <span>{plural(selected.size, 'examen')}</span>
@@ -347,6 +323,21 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
               <button type="button" onClick={() => void sortByRegion()}>Ranger par région</button>
             </div>
           )}
+          {job.pending
+            .filter((p) => !words.length && format !== 'tpack' && (place.kind === 'all' || (place.kind === 'loose' ? !p.folder : p.folder === place.name)))
+            .map((p) => (
+              <article key={p.exam.manifest.caseId} className="lib-card" data-pending>
+                <button type="button" className="lib-open" title={p.exam.manifest.title} onClick={() => onOpenArchive(p.exam)}>
+                  <div className="lib-img">
+                    {p.thumb && <img src={p.thumb} alt="" draggable={false} />}
+                    <em>{[...new Set(p.exam.manifest.series.map((s) => MODALITY[s.modality] ?? s.modality))].join(' + ')}</em>
+                    <progress value={p.ratio} aria-label="Enregistrement" />
+                  </div>
+                  <b>{p.exam.manifest.title}</b>
+                  <small>{plural(p.exam.manifest.series.length, 'série')}</small>
+                </button>
+              </article>
+            ))}
           {shown.map((c) => (
             <article
               key={c.id}
@@ -380,7 +371,7 @@ export const CaseLibraryView: React.FC<CaseLibraryViewProps> = ({ onOpenArchive,
               )}
             </article>
           ))}
-          {exams && shown.length === 0 && (
+          {exams && shown.length === 0 && job.pending.length === 0 && (
             <div className="lib-empty">
               {words.length ? <Search /> : <Folder />}
               <p>{words.length ? 'Aucun examen ne correspond' : place.kind === 'folder' ? 'Dossier vide. Glissez-y des examens ou des fichiers.' : format !== 'all' ? 'Aucun examen de ce format' : 'Aucun examen. Glissez ici un dossier DICOM ou des fichiers .tpack.'}</p>

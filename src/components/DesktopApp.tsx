@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, FileUp, FolderOpen, RefreshCw } from 'lucide-react';
 import { LoadedTPackArchive } from '../core/tpackLoader';
+import { useImport } from '../core/importQueue';
 
 const LATEST = 'https://github.com/Mrthomaslef/dicomviewer/releases/latest/download/';
 const FILES = {
@@ -114,12 +115,39 @@ export const OpenButton: React.FC<{ onFiles(): void; onFolder(): void }> = ({ on
   );
 };
 
+/** Import en cours, visible depuis les autres écrans. Un clic mène à la bibliothèque. */
+export const ImportBadge: React.FC<{ onClick(): void }> = ({ onClick }) => {
+  const { busy, text, ratio } = useImport();
+  const was = useRef(busy);
+  const [end, setEnd] = useState('');
+  useEffect(() => {
+    if (!busy && was.current) setEnd(text || 'Import terminé');
+    was.current = busy;
+  }, [busy, text]);
+  useEffect(() => {
+    if (!end) return;
+    const t = setTimeout(() => setEnd(''), 6000);
+    return () => clearTimeout(t);
+  }, [end]);
+  if (!busy && !end) return null;
+  return (
+    <button type="button" role="status" onClick={onClick} title="Voir dans la bibliothèque"
+      className={`${pill} relative overflow-hidden bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-100 tabular-nums max-w-64 max-sm:fixed max-sm:top-14 max-sm:right-3 max-sm:z-40`}>
+      <span className="hidden sm:inline truncate">{busy ? text : end}</span>
+      <span className="sm:hidden">{busy ? (ratio === undefined ? '…' : `${Math.round(ratio * 100)} %`) : 'Import'}</span>
+      {busy && <span className="absolute left-0 bottom-0 h-0.5 bg-cyan-400" style={{ width: `${(ratio ?? 0) * 100}%` }} />}
+    </button>
+  );
+};
+
 /** Dans l'application : recherche les mises à jour, puis les installe. */
 export const UpdateButton: React.FC<{ archive: LoadedTPackArchive | null }> = ({ archive }) => {
   const desktop = window.tpackDesktop;
   const [ready, setReady] = useState<{ full: boolean } | null>(null);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  // Une mise à jour relance l'application : elle attend la fin de l'import.
+  const importing = useImport().busy;
   useEffect(() => {
     desktop?.onUpdate?.(setReady);
     desktop?.onUpdateProgress?.((r) => {
@@ -153,9 +181,9 @@ export const UpdateButton: React.FC<{ archive: LoadedTPackArchive | null }> = ({
   return (
     <button
       type="button"
-      disabled={busy}
+      disabled={busy || importing}
       onClick={() => void act()}
-      title={hot ? 'Les mesures en cours ne sont pas conservées' : 'Rechercher une mise à jour'}
+      title={importing ? 'Disponible après l’import' : hot ? 'Les mesures en cours ne sont pas conservées' : 'Rechercher une mise à jour'}
       className={`${pill} ${hot ? 'bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-slate-950 font-semibold' : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-200'}`}
     >
       <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
