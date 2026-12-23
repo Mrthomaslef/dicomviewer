@@ -56,7 +56,9 @@ const uid = () => `g${Date.now().toString(36)}${Math.random().toString(36).slice
 
 type Gesture =
   | { kind: 'scroll'; acc: number }
-  | { kind: 'window' | 'zoom' | 'pan' | 'swivel' }
+  | { kind: 'window' | 'pan' | 'swivel' }
+  /** Point fixe du zoom, depuis le centre de la fenêtre. */
+  | { kind: 'zoom'; cx: number; cy: number }
   | { kind: 'draw'; id: string; point: number }
   | { kind: 'handle'; id: string; point: number }
   | { kind: 'move'; id: string; from: [number, number]; pts: [number, number][] }
@@ -410,7 +412,11 @@ export const Viewport = React.memo(function Viewport(props: Props) {
       return;
     }
     if (button === 2) {
-      gesture.current = { kind: 'scroll', acc: 0 };
+      // Maj + clic droit : zoom vers l'endroit pointé.
+      gesture.current = e.shiftKey
+        ? { kind: 'zoom', cx: x - tRef.current.vw / 2, cy: y - tRef.current.vh / 2 }
+        : { kind: 'scroll', acc: 0 };
+      if (e.shiftKey) setCursor('zoom-in');
       return;
     }
     if (touch) {
@@ -479,7 +485,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
       tool === 'window' || tool === 'pan'
         ? { kind: tool }
         : tool === 'zoom'
-        ? { kind: e.shiftKey ? 'pan' : 'zoom' }
+        ? e.shiftKey ? { kind: 'pan' } : { kind: 'zoom', cx: 0, cy: 0 }
         : tool === 'swivel' && p.view.mpr && p.volume
         ? { kind: 'swivel' }
         : { kind: 'scroll', acc: 0 };
@@ -540,7 +546,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
         ctl.panBy(index, dx, dy);
         break;
       case 'zoom':
-        ctl.zoomBy(index, Math.exp(-dy * 0.008), 0, 0);
+        ctl.zoomBy(index, Math.exp(-dy * 0.008), g.cx, g.cy);
         break;
       case 'swivel': {
         if (e.shiftKey) {
@@ -602,11 +608,12 @@ export const Viewport = React.memo(function Viewport(props: Props) {
     const g = gesture.current;
     const p = live.current;
     gesture.current = { kind: 'none' };
+    if (g.kind === 'zoom') setCursor('');
     if (loupe.current) {
       loupe.current = null;
       refresh((n) => n + 1);
     }
-    if (start.current.button === 2 && !start.current.moved && e.type === 'pointerup') {
+    if (start.current.button === 2 && !start.current.moved && g.kind !== 'zoom' && e.type === 'pointerup') {
       ctl.openMenu(index, e.clientX, e.clientY);
       return;
     }

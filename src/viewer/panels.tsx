@@ -157,6 +157,7 @@ export function HelpPanel(props: { bindings: Bindings; onChange(b: Bindings | nu
               ['Molette maintenue', 'Fenêtrage'],
               ['Clic droit', 'Menu, MPR 3 plans'],
               ['Clic droit maintenu', 'Défiler'],
+              ['Maj + clic droit maintenu', 'Zoom'],
               ['Ctrl + molette', 'Zoom'],
               ['Maj + molette', 'Décaler une série liée'],
               ['Espace maintenu', 'Déplacer'],
