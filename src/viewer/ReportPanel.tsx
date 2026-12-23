@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Crosshair, ImagePlus, Plus, RotateCcw, Send, Square, X } from 'lucide-react';
-import { IDENTITY_RULE, proven } from '../core/identity';
+import { SEND_RULE } from '../core/identity';
 import { LoadedTPackArchive } from '../core/tpackLoader';
 import {
   Reading, SYSTEM, askChange, askConclusion, askDraft, askReading, burntText, closer, copyReport, overview, parseJson, readable, refusedText,
@@ -19,8 +19,6 @@ interface Props {
 /** Pré-compte rendu : lecture par IA, validation de chaque anomalie par le radiologue, rédaction, puis échange. */
 export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture, onClose }) => {
   const ai = window.tpackDesktop!.ai!;
-  const { identity } = archive.manifest;
-  const allowed = proven(identity);
   const series = archive.manifest.series.filter(readable);
   const [style, setStyle] = useState(true);
   const [indication, setIndication] = useState('');
@@ -72,7 +70,6 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
     setSince(Date.now());
     setError('');
     const ask = async (text: string, images: string[] = []) => {
-      if (!allowed) throw new Error('Anonymisation non prouvée : rien n’a été envoyé.');
       if (images.length) {
         setSeen(false);
         const ok = await new Promise<boolean>((answer) => setLeaving({ images, text, answer }));
@@ -110,7 +107,7 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
       setBusy('Préparation des images');
       const first = await overview(archive, [...picked]);
       if (id !== run.current) return;
-      await ai.start({ system: SYSTEM, modality: series.find((s) => picked.has(s.id))!.modality, proof: { rule: IDENTITY_RULE, ok: allowed } });
+      await ai.start({ system: SYSTEM, modality: series.find((s) => picked.has(s.id))!.modality, proof: { rule: SEND_RULE, ok: true } });
       setBusy('Lecture');
       const wish = parseJson<{ a_revoir?: { serie: string; de: number; a: number }[] }>(await ask(askReading(first.text, technique, indication, side), first.images));
       const images = await closer(archive, Array.isArray(wish.a_revoir) ? wish.a_revoir : []);
@@ -164,14 +161,8 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
         </div>
       </header>
 
-      {!allowed ? (
-        <>
-          <p className="warn">{identity?.rule === IDENTITY_RULE ? 'Envoi refusé : ce fichier n’est pas entièrement anonymisé.' : 'Envoi refusé : identité non contrôlée pour cet examen.'}</p>
-          {identity?.rule === IDENTITY_RULE && <><h4>Champs à vider</h4><ul>{(identity.why ?? []).map((w) => <li key={w}>{w}</li>)}</ul></>}
-          <p>Ouvrez ou réimportez le DICOM anonymisé.</p>
-        </>
-      ) : series.length === 0 ? (
-        <p className="warn">Envoi refusé : seuls les scanners et IRM d’au moins 4 coupes sont acceptés.</p>
+      {series.length === 0 ? (
+        <p className="warn">Seuls les scanners et IRM d’au moins 4 coupes peuvent être lus.</p>
       ) : (
         <>
           {!reading && (

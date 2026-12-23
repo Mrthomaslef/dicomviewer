@@ -1,5 +1,5 @@
 import dicomParser from 'dicom-parser';
-import { checkIdentity } from './identity';
+import { personalWords } from './identity';
 
 export type DicomSortMode =
   | 'pacs_auto'
@@ -54,8 +54,8 @@ export interface ParsedDicomSlice {
   studyDescription: string;
   studyDate: string;
   patientKey: string;
-  /** Champs qui empêchent de tenir le fichier pour anonymisé. Vide : anonymisation prouvée. */
-  identity: string[];
+  /** Noms présents dans l'en-tête, pour les effacer des descriptions. Jamais enregistrés. */
+  personal: string[];
 }
 
 export type AnatomicalPlane = 'AXIAL' | 'CORONAL' | 'SAGITTAL';
@@ -353,20 +353,6 @@ export async function parseDicomFile(
     if (!pixelDataElement) {
       return null;
     }
-    let identity: string[] = [];
-    if (opts.headerOnly && frame === 0) {
-      // Rien ne doit se cacher après l'image : si sa fin n'est pas celle du fichier, tout est relu.
-      const end = pixelDataElement.length === 0xffffffff || pixelDataElement.encapsulatedPixelData || pixelDataElement.hadUndefinedLength ? -1 : pixelDataElement.dataOffset + pixelDataElement.length;
-      if (end === file.size) identity = checkIdentity(dataSet, true);
-      else {
-        try {
-          identity = checkIdentity(dicomParser.parseDicom(new Uint8Array(await file.arrayBuffer())), true);
-        } catch {
-          identity = ['fichier incomplet ou illisible en entier'];
-        }
-      }
-    }
-
     const rows = dataSet.uint16('x00280010') || 256;
     const columns = dataSet.uint16('x00280011') || 256;
     const bitsAllocated = dataSet.uint16('x00280100') || 16;
@@ -584,7 +570,9 @@ export async function parseDicomFile(
       studyDescription: (dataSet.string('x00081030') || '').trim(),
       studyDate: (dataSet.string('x00080020') || '').trim(),
       patientKey: (dataSet.string('x00100020') || '').trim(),
-      identity,
+      personal: personalWords(
+        ['x00100010', 'x00100020', 'x00101001', 'x00101005', 'x00101060', 'x00080090', 'x00081048', 'x00081050', 'x00081060', 'x00081070', 'x00321032', 'x00080050'].map((t) => dataSet.string(t))
+      ),
     };
   } catch (err) {
     if (err instanceof UnsupportedCompression) throw err;
@@ -599,7 +587,7 @@ export async function parseDicomFrames(file: File, headerOnly: boolean): Promise
   const out = [first];
   for (let frame = 1; frame < first.frameCount; frame++) {
     const next = await parseDicomFile(file, { headerOnly, frame });
-    if (next) out.push({ ...next, identity: first.identity });
+    if (next) out.push(next);
   }
   return out;
 }

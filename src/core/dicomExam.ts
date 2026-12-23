@@ -2,7 +2,7 @@ import { unzipSync } from 'fflate';
 import { PedagogicalManifest, SeriesManifest } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice, UnsupportedCompression, parseDicomFile, parseDicomFiles } from './dicomReader';
 import { Frame, FrameStore, LoadedTPackArchive } from './tpackLoader';
-import { IDENTITY_RULE } from './identity';
+import { cleanText } from './identity';
 import { jobOf, readInt16, toGray } from './sliceEncoder';
 import { NamedJob, writeTPack } from './tpackWriter';
 
@@ -160,25 +160,26 @@ async function toArchive(series: ParsedDicomSeries[], studies: string[]): Promis
   const byId: Record<string, SeriesManifest> = {};
   const slices: Record<string, ParsedDicomSlice[]> = {};
   const seriesMap: LoadedTPackArchive['seriesMap'] = {};
+  // Anonymisation : aucun nom de l'en-tête ne survit dans les textes conservés.
+  const personal = [...new Set(series.flatMap((s) => s.slices.flatMap((x) => x.personal)))];
+  const clean = (t: string) => cleanText(t, personal);
   series.forEach((s, i) => {
     const id = `s${i + 1}`;
     const date = s.slices[0].studyDate;
     // Plusieurs examens du même patient : l'année et le mois suffisent à les distinguer.
-    const m = manifestOf(s, id, spaces, studies.length > 1 && /^\d{8}$/.test(date) ? `${date.slice(4, 6)}/${date.slice(0, 4)} ` : '');
+    const m = manifestOf({ ...s, description: clean(s.description) || `Série ${i + 1}` }, id, spaces, studies.length > 1 && /^\d{8}$/.test(date) ? `${date.slice(4, 6)}/${date.slice(0, 4)} ` : '');
     manifests.push(m);
     byId[id] = m;
     slices[id] = s.slices;
     seriesMap[id] = { manifest: m };
   });
   const main = series.reduce((a, b) => (b.slices.length > a.slices.length ? b : a)).slices[0];
-  const why = [...new Set(series.flatMap((s) => s.slices.flatMap((x) => x.identity)))].slice(0, 12);
   const manifest: PedagogicalManifest = {
     formatVersion: '1.1',
     caseId: await examId(studies.join('|')),
-    title: main.studyDescription || series[0].description,
+    title: clean(main.studyDescription) || clean(series[0].description) || 'Examen',
     modality: main.modality,
-    anatomicalRegion: series.find((s) => s.bodyPartExamined)?.bodyPartExamined,
-    identity: { rule: IDENTITY_RULE, ok: why.length === 0, ...(why.length ? { why } : {}) },
+    anatomicalRegion: clean(series.find((s) => s.bodyPartExamined)?.bodyPartExamined ?? '') || undefined,
     series: manifests,
   };
   return {

@@ -8,8 +8,6 @@ export interface PedagogicalManifest {
   diagnosis?: string;
   keySliceIndex?: number;
   keyWindowKey?: string;
-  /** Résultat du contrôle strict fait à la lecture du DICOM (src/core/identity.ts). Absent : jamais contrôlé, donc pas d'envoi. */
-  identity?: { rule: number; ok: boolean; why?: string[] };
   series: SeriesManifest[];
 }
 

@@ -294,3 +294,6 @@ export async function copyReport(text: string) {
     }),
   ]);
 }
+
+/** Tout le texte tiré de l'examen et proposé à l'envoi : utilisé par le test automatique. */
+export const overviewText = (a: LoadedTPackArchive, ids: string[]) => askReading('', sequences(a, ids), '', '');

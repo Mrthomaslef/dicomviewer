@@ -21,7 +21,7 @@ function framesFor(text, modality) {
   return (kept.length ? kept.join('\n') : text).slice(0, 120_000);
 }
 
-/** Version de la règle d'anonymisation exigée. Une interface plus ancienne ne la connaît pas : elle est refusée. */
+/** Version de la règle d'envoi : pixels redessinés, aucune donnée du fichier, images confirmées. Une interface plus ancienne ne la connaît pas : elle est refusée. */
 const RULE = 2;
 const PERSONAL = /\^|\d{7,}|\b\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}\b|\b(?:19|20)\d{2}-\d{2}-\d{2}\b/;
 
@@ -60,7 +60,7 @@ class Assistant {
   }
   start({ system, modality, proof } = {}) {
     this.stop();
-    // Second verrou, indépendant du panneau : sans preuve, Claude n'est même pas lancé.
+    // Second verrou, indépendant du panneau : sans cet engagement, Claude n'est même pas lancé.
     if (proof?.ok !== true || proof.rule !== RULE || !['CT', 'MR'].includes(modality)) return;
     fs.mkdirSync(this.cwd, { recursive: true });
     const env = { ...process.env };

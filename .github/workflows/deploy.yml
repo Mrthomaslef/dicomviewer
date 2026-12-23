@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Vérifier qu'aucun examen nominatif ne peut être envoyé
+      - name: Vérifier l'anonymisation à la conversion et le verrou d'envoi
         run: npm test
 
       - name: Build production bundle

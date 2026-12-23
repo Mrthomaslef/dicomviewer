@@ -6,7 +6,7 @@ import {
   Undo2, Axis3d, X,
 } from 'lucide-react';
 import { LoadedTPackArchive } from '../core/tpackLoader';
-import { IDENTITY_RULE } from '../core/identity';
+import { SEND_RULE } from '../core/identity';
 import { readable } from '../core/aiReport';
 import { SeriesManifest } from '../types/manifest';
 import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
@@ -97,8 +97,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const [report, setReport] = useState<'none' | 'open' | 'hidden'>('none');
   const [canReport, setCanReport] = useState(false);
   useEffect(() => {
-    // Une application plus ancienne ne vérifie pas elle-même la preuve d'anonymisation : pas d'envoi.
-    void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available && s.rule === IDENTITY_RULE));
+    // Une application plus ancienne n'exige pas la confirmation des images : pas d'envoi.
+    void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available && s.rule === SEND_RULE));
   }, []);
   const [revealed, setRevealed] = useState(false);
   const [help, setHelp] = useState(false);
