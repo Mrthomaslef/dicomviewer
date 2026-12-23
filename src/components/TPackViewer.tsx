@@ -470,6 +470,49 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     warnVolume(vol);
   }, [centerOf, ensureVolume, exitGroup, model, say, setViews, sliceAt, warnVolume]);
 
+  /**
+   * Axial, sagittal ou coronal dans la fenêtre active, sans changer de niveau.
+   * Le plan d'acquisition s'affiche en images natives, les autres sont recalculés dans le volume.
+   * Sans volume possible, passe à une série acquise dans ce plan s'il y en a une.
+   */
+  const planeTicket = useRef(0);
+  const showPlane = useCallback(
+    async (role: Plane) => {
+      const ticket = ++planeTicket.current;
+      const i = st.current.active;
+      const v = st.current.views[i];
+      const pane = st.current.views.findIndex((x) => x.mpr?.role === role);
+      if (pane >= 0) {
+        ctl.activate(pane);
+        setMaxed(pane);
+        return;
+      }
+      const s = model.manifest(v.seriesId);
+      const native = model.plane(v.seriesId) ?? (s.modality === 'CT' ? 'ax' : null);
+      const square: Partial<View> = { zoom: 1, panX: 0, panY: 0, rot: 0, flipH: false, flipV: false };
+      const why = native ? model.whyNoVolume(v.seriesId) : 'Plan d’acquisition inconnu';
+      if (native === role) {
+        if (v.mpr) ctl.patch(i, { ...square, mpr: null, slab: 'none', slice: sliceAt(v.seriesId, v.mpr.center) });
+        setTool((t) => (t === 'swivel' ? 'pointer' : t));
+        return;
+      }
+      if (why) {
+        const other = series.find((x) => x.modality === s.modality && model.plane(x.id) === role && x.sliceCount > 1);
+        if (!other) return say(`${PLANE_LABEL[role]} indisponible · ${why}`);
+        showSeries(i, other.id);
+        return;
+      }
+      const vol = await ensureVolume(v.seriesId, v.windowKey);
+      const now = st.current.views[i];
+      if (!vol || ticket !== planeTicket.current || !now || now.seriesId !== v.seriesId) return;
+      ctl.patch(i, { ...square, slab: now.mpr ? now.slab : 'none', mpr: { role: 'free', center: now.mpr?.center ?? centerOf(now), ...PLANE_AXES[role] } });
+      setCine((c) => (c === i ? null : c));
+      setTool((t) => (t === 'swivel' ? 'pointer' : t));
+      if (!now.mpr) warnVolume(vol);
+    },
+    [centerOf, ctl, ensureVolume, model, say, series, showSeries, sliceAt, warnVolume]
+  );
+
   const setSlab = useCallback(
     (mode: View['slab']) => {
       const i = st.current.active;
@@ -543,7 +586,10 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
 
   const removeGraphics = useCallback(
     (all: boolean) => {
-      const { graphics: g, selected: id } = st.current;
+      const { graphics: g, selected } = st.current;
+      // Rien de sélectionné : le dernier tracé visible dans la fenêtre active.
+      const v = st.current.views[st.current.active];
+      const id = selected ?? g.filter((x) => x.key === graphicKey(v)).pop()?.id;
       if (!all && !id) return;
       const next = all ? [] : g.filter((x) => x.id !== id);
       if (next.length !== g.length) ctl.commitGraphics(next, true);
@@ -617,6 +663,9 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         case 'preset1': return void applyPreset(1);
         case 'preset2': return void applyPreset(2);
         case 'preset3': return void applyPreset(3);
+        case 'planeAx': return void showPlane('ax');
+        case 'planeSag': return void showPlane('sag');
+        case 'planeCor': return void showPlane('cor');
         case 'mprSwivel': return void toggleSwivel();
         case 'mpr3': return void toggleMpr3();
         case 'mip': return setSlab('mip');
@@ -666,7 +715,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       }
     },
     [applyPreset, ctl, embedded, fullscreen, goKeySlice, model, oneToOne, pickTool, removeGraphics, reset, series,
-      setLayout, setSlab, showSeries, toggleLink, toggleMpr3, toggleSwivel]
+      setLayout, setSlab, showPlane, showSeries, toggleLink, toggleMpr3, toggleSwivel]
   );
 
   /* ---------- Clavier ---------- */
@@ -976,13 +1025,11 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
           </div>
           {item('mpr3', groupOn ? 'Quitter le MPR' : 'MPR 3 plans', groupOn ? <X /> : <Axis3d />, false, Boolean(why))}
           {item('mprSwivel', activeView.mpr?.role === 'free' ? 'Quitter le MPR oblique' : groupOn ? 'Tourner les plans' : 'MPR oblique', <Rotate3d />, tool === 'swivel', Boolean(why))}
-          {activeView.mpr?.role === 'free' && (
-            <div className="planes">
-              {(['ax', 'cor', 'sag'] as Plane[]).map((p) => (
-                <button key={p} type="button" onClick={() => { setMenu(null); ctl.patch(active, { mpr: { ...activeView.mpr!, ...PLANE_AXES[p] } }); }}>{PLANE_LABEL[p]}</button>
-              ))}
-            </div>
-          )}
+          <div className="planes">
+            {([['planeAx', 'ax'], ['planeSag', 'sag'], ['planeCor', 'cor']] as [ActionId, Plane][]).map(([id, p]) => (
+              <button key={p} type="button" title={tip(PLANE_LABEL[p], id)} data-act={id} onClick={() => { setMenu(null); run(id); }}>{PLANE_LABEL[p]}</button>
+            ))}
+          </div>
           {why && <small>MPR indisponible · {why}</small>}
           {item('mip', 'MIP', <Layers />, activeView.slab === 'mip')}
           {activeView.slab !== 'none' && (

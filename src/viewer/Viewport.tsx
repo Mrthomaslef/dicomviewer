@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import { AnnotationItem } from '../types/manifest';
-import { Vec3, add, cross, directionLabel, dot, mul, PLANE_LABEL, sub } from './geometry';
+import { Vec3, add, cross, directionLabel, dot, mul, PLANE_AXES, PLANE_LABEL, sub } from './geometry';
 import {
   Graphic, PackModel, ShownPlane, Tool, Transform, View, crossLine, graphicKey, isDrawTool, shownPlane,
 } from './model';
@@ -784,7 +784,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
             <b>{title}</b>
             {view.mpr && (
               <span style={props.color ? { color: props.color } : undefined}>
-                {view.mpr.role === 'free' ? 'MPR oblique' : `MPR ${PLANE_LABEL[view.mpr.role].toLowerCase()}`}
+                {`MPR ${mprName(view.mpr)}`}
               </span>
             )}
             {view.mpr && !plane.oriented && <span className="vp-warn">{compact ? 'D/G non vérifiés' : 'Droite/gauche non vérifiée'}</span>}
@@ -868,6 +868,12 @@ const CURSORS: Record<Tool, string> = {
   line: 'crosshair', angle: 'crosshair', ellipse: 'crosshair', arrow: 'crosshair', text: 'text', calibrate: 'crosshair',
 };
 const turnRadius = (s: { w: number; h: number }) => Math.min(s.w, s.h) * 0.36;
+/** Nom du plan affiché : « oblique » dès qu'il s'écarte des trois plans standard. */
+function mprName(m: NonNullable<View['mpr']>): string {
+  if (m.role !== 'free') return PLANE_LABEL[m.role].toLowerCase();
+  const p = (['ax', 'cor', 'sag'] as const).find((k) => dot(m.u, PLANE_AXES[k].u) > 0.9999 && dot(m.v, PLANE_AXES[k].v) > 0.9999);
+  return p ? PLANE_LABEL[p].toLowerCase() : 'oblique';
+}
 const norm = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 
 /** Vecteur écran -> axes image, sans échelle. */

@@ -4,7 +4,7 @@
  * - Chiffres : comparés à la touche physique (event.code), donc sans Maj en AZERTY, pavé numérique compris.
  */
 export type ActionId =
-  | 'preset1' | 'preset2' | 'preset3' | 'mprSwivel' | 'mpr3' | 'mip'
+  | 'preset1' | 'preset2' | 'preset3' | 'planeAx' | 'planeSag' | 'planeCor' | 'mprSwivel' | 'mpr3' | 'mip'
   | 'pointer' | 'window' | 'zoom' | 'pan'
   | 'line' | 'angle' | 'ellipse' | 'arrow' | 'text' | 'calibrate' | 'undo' | 'redo' | 'delete' | 'graphics'
   | 'next' | 'prev' | 'next10' | 'prev10' | 'first' | 'last' | 'cine' | 'keySlice'
@@ -29,6 +29,9 @@ export const ACTIONS: ActionDef[] = [
   { id: 'window', group: 'Fenêtrage', label: 'Outil fenêtrage', keys: ['W'] },
   { id: 'invert', group: 'Fenêtrage', label: 'Inverser', keys: ['N', 'Alt+I'], vue: 'Alt+I' },
 
+  { id: 'planeAx', group: 'MPR et MIP', label: 'Axial', keys: ['A'] },
+  { id: 'planeSag', group: 'MPR et MIP', label: 'Sagittal', keys: ['S'] },
+  { id: 'planeCor', group: 'MPR et MIP', label: 'Coronal', keys: ['C'] },
   { id: 'mprSwivel', group: 'MPR et MIP', label: 'MPR : tourner le plan', keys: ['M'] },
   { id: 'mpr3', group: 'MPR et MIP', label: 'MPR 3 plans', keys: ['Shift+M'] },
   { id: 'mip', group: 'MPR et MIP', label: 'MIP', keys: ['I'] },
@@ -36,7 +39,7 @@ export const ACTIONS: ActionDef[] = [
   { id: 'slabDown', group: 'MPR et MIP', label: 'Épaisseur −', keys: ['-'] },
 
   { id: 'line', group: 'Mesures', label: 'Distance', keys: ['D', 'Alt+L'], vue: 'Alt+L' },
-  { id: 'angle', group: 'Mesures', label: 'Angle', keys: ['A'] },
+  { id: 'angle', group: 'Mesures', label: 'Angle', keys: ['Y'] },
   { id: 'ellipse', group: 'Mesures', label: 'Zone (ROI)', keys: ['E', 'Ctrl+Alt+O'], vue: 'Ctrl+Alt+O' },
   { id: 'arrow', group: 'Mesures', label: 'Flèche', keys: ['F'] },
   { id: 'text', group: 'Mesures', label: 'Texte', keys: ['T', 'Alt+T'], vue: 'Alt+T' },
@@ -65,7 +68,7 @@ export const ACTIONS: ActionDef[] = [
   { id: 'last', group: 'Défilement', label: 'Dernière coupe', keys: ['End'] },
   { id: 'nextSeries', group: 'Défilement', label: 'Série suivante', keys: ['ArrowRight'] },
   { id: 'prevSeries', group: 'Défilement', label: 'Série précédente', keys: ['ArrowLeft'] },
-  { id: 'cine', group: 'Défilement', label: 'Ciné', keys: ['C', 'Ctrl+ArrowUp'], vue: 'Ctrl+ArrowUp' },
+  { id: 'cine', group: 'Défilement', label: 'Ciné', keys: ['Shift+C', 'Ctrl+ArrowUp'], vue: 'Ctrl+ArrowUp' },
   { id: 'keySlice', group: 'Défilement', label: 'Coupe clé', keys: ['K'] },
 
   { id: 'pointer', group: 'Image', label: 'Pointeur', keys: ['V', 'Ctrl+I'], vue: 'Ctrl+I' },
@@ -79,7 +82,7 @@ export const ACTIONS: ActionDef[] = [
   { id: 'rotR', group: 'Image', label: 'Rotation à droite', keys: ['Shift+ArrowRight'] },
   { id: 'rotL', group: 'Image', label: 'Rotation à gauche', keys: ['Shift+ArrowLeft'] },
 
-  { id: 'strip', group: 'Affichage', label: 'Bandeau des séries', keys: ['S'] },
+  { id: 'strip', group: 'Affichage', label: 'Bandeau des séries', keys: ['B'] },
   { id: 'overlay', group: 'Affichage', label: 'Infos sur l’image', keys: ['O'] },
   { id: 'teaching', group: 'Affichage', label: 'Cas et réponse', keys: ['Q'] },
   { id: 'annotations', group: 'Affichage', label: 'Annotations du cas', keys: ['Shift+A'] },
@@ -89,6 +92,8 @@ export const ACTIONS: ActionDef[] = [
 
 export type Bindings = Record<ActionId, string[]>;
 const STORE = 'tpack_shortcuts_v1';
+/** Réglages d'origine de la première version, remplacés depuis. */
+const FORMER: Partial<Record<ActionId, string>> = { angle: 'A', strip: 'S', cine: 'C,Ctrl+ArrowUp' };
 
 export const defaultBindings = (): Bindings =>
   Object.fromEntries(ACTIONS.map((a) => [a.id, [...a.keys]])) as Bindings;
@@ -97,7 +102,16 @@ export function loadBindings(): Bindings {
   const out = defaultBindings();
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || '{}') as Partial<Bindings>;
-    for (const a of ACTIONS) if (Array.isArray(saved[a.id])) out[a.id] = saved[a.id]!;
+    for (const a of ACTIONS) {
+      const mine = saved[a.id];
+      // Une touche jamais personnalisée suit le nouveau réglage d'origine.
+      if (Array.isArray(mine) && mine.join() !== FORMER[a.id]) out[a.id] = mine;
+    }
+    // A, S, C enregistrées avant l'arrivée des plans : une touche ne sert qu'une fois.
+    for (const id of ['planeAx', 'planeSag', 'planeCor'] as ActionId[]) {
+      if (saved[id]) continue;
+      for (const a of ACTIONS) if (a.id !== id) out[a.id] = out[a.id].filter((c) => !out[id].includes(c));
+    }
   } catch {
     // Réglages illisibles : on garde les valeurs par défaut.
   }
