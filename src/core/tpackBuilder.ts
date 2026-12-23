@@ -7,6 +7,7 @@ import {
   WindowPresetConfig,
 } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice } from './dicomReader';
+import { cleanManifest, cleanText } from './identity';
 import { deltaBytes } from './sliceEncoder';
 import type { WorkerEncodeRequest, WorkerEncodeResponse } from './webpEncoder.worker';
 
@@ -403,6 +404,7 @@ export async function buildTPackArchive(
   config: TPackBuildConfig,
   onProgress?: (encodedFrames: number, totalFrames: number) => void
 ): Promise<Uint8Array> {
+  const personal = [...new Set(config.seriesOptions.flatMap((o) => o.series.slices.flatMap((x) => x.personal)))];
   const zipFiles: Record<string, Uint8Array> = {};
   const seriesManifests: SeriesManifest[] = [];
   const spaces: string[] = [];
@@ -412,7 +414,10 @@ export async function buildTPackArchive(
   let encodedSoFar = 0;
 
   try {
-    for (const opt of config.seriesOptions) {
+    for (const [n, given] of config.seriesOptions.entries()) {
+      // Le nom de dossier de la série est écrit dans le fichier : même nettoyage que sa description.
+      const same = [given.seriesId, given.description].every((t) => cleanText(t, personal) === t);
+      const opt = same ? given : { ...given, seriesId: `s${n + 1}` };
       const { series } = opt;
       const clampedStart = Math.max(0, Math.min(opt.startIndex, series.slices.length - 1));
       const clampedEnd = Math.max(clampedStart, Math.min(opt.endIndex, series.slices.length - 1));
@@ -574,18 +579,21 @@ export async function buildTPackArchive(
     encoder.terminate();
   }
 
-  const manifest: PedagogicalManifest = {
-    formatVersion: '1.1',
-    caseId: config.caseId,
-    title: config.title,
-    modality: config.modality,
-    anatomicalRegion: config.anatomicalRegion,
-    clinicalHistory: config.clinicalHistory,
-    diagnosis: config.diagnosis,
-    keySliceIndex: config.keySliceIndex,
-    keyWindowKey: config.keyWindowKey,
-    series: seriesManifests,
-  };
+  const manifest = cleanManifest(
+    {
+      formatVersion: '1.1',
+      caseId: config.caseId,
+      title: config.title,
+      modality: config.modality,
+      anatomicalRegion: config.anatomicalRegion,
+      clinicalHistory: config.clinicalHistory,
+      diagnosis: config.diagnosis,
+      keySliceIndex: config.keySliceIndex,
+      keyWindowKey: config.keyWindowKey,
+      series: seriesManifests,
+    },
+    personal
+  );
 
   zipFiles['manifest.json'] = strToU8(JSON.stringify(manifest, null, 2));
 

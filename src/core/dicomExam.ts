@@ -2,7 +2,7 @@ import { unzipSync } from 'fflate';
 import { PedagogicalManifest, SeriesManifest } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice, UnsupportedCompression, parseDicomFile, parseDicomFiles } from './dicomReader';
 import { Frame, FrameStore, LoadedTPackArchive } from './tpackLoader';
-import { cleanText } from './identity';
+import { cleanManifest } from './identity';
 import { jobOf, readInt16, toGray } from './sliceEncoder';
 import { NamedJob, writeTPack } from './tpackWriter';
 
@@ -49,6 +49,10 @@ class DicomFrameStore extends FrameStore {
     const s = this.slices[seriesId]?.[idx];
     const { slope, intercept } = this.series[seriesId].hd!;
     return s && readInt16(s.file, s.frame, slope, intercept);
+  }
+  /** Noms de l'en-tête à effacer, gardés en mémoire seulement. */
+  personal(): string[] {
+    return [...new Set(Object.values(this.slices).flatMap((l) => l.flatMap((s) => s.personal)))];
   }
   /** Où lire chaque image, pour la conversion. */
   jobs(): NamedJob[] {
@@ -160,14 +164,11 @@ async function toArchive(series: ParsedDicomSeries[], studies: string[]): Promis
   const byId: Record<string, SeriesManifest> = {};
   const slices: Record<string, ParsedDicomSlice[]> = {};
   const seriesMap: LoadedTPackArchive['seriesMap'] = {};
-  // Anonymisation : aucun nom de l'en-tête ne survit dans les textes conservés.
-  const personal = [...new Set(series.flatMap((s) => s.slices.flatMap((x) => x.personal)))];
-  const clean = (t: string) => cleanText(t, personal);
   series.forEach((s, i) => {
     const id = `s${i + 1}`;
     const date = s.slices[0].studyDate;
     // Plusieurs examens du même patient : l'année et le mois suffisent à les distinguer.
-    const m = manifestOf({ ...s, description: clean(s.description) || `Série ${i + 1}` }, id, spaces, studies.length > 1 && /^\d{8}$/.test(date) ? `${date.slice(4, 6)}/${date.slice(0, 4)} ` : '');
+    const m = manifestOf(s, id, spaces, studies.length > 1 && /^\d{8}$/.test(date) ? `${date.slice(4, 6)}/${date.slice(0, 4)} ` : '');
     manifests.push(m);
     byId[id] = m;
     slices[id] = s.slices;
@@ -177,9 +178,9 @@ async function toArchive(series: ParsedDicomSeries[], studies: string[]): Promis
   const manifest: PedagogicalManifest = {
     formatVersion: '1.1',
     caseId: await examId(studies.join('|')),
-    title: clean(main.studyDescription) || clean(series[0].description) || 'Examen',
+    title: main.studyDescription || series[0].description,
     modality: main.modality,
-    anatomicalRegion: clean(series.find((s) => s.bodyPartExamined)?.bodyPartExamined ?? '') || undefined,
+    anatomicalRegion: series.find((s) => s.bodyPartExamined)?.bodyPartExamined,
     series: manifests,
   };
   return {
@@ -211,7 +212,7 @@ export async function readDicomExams(files: File[], together: boolean, onProgres
 
 /** Fichier .tpack complet, avec les valeurs d'origine. */
 export const dicomToTPack = (exam: LoadedTPackArchive, onProgress?: Progress) =>
-  writeTPack(exam.manifest, (exam.frames as DicomFrameStore).jobs(), onProgress);
+  writeTPack(cleanManifest(exam.manifest, (exam.frames as DicomFrameStore).personal()), (exam.frames as DicomFrameStore).jobs(), onProgress);
 
 const IGNORED = /^(DICOMDIR|LOCKFILE|VERSION|README.*|AUTORUN.*|Thumbs\.db|\..*)$/i;
 const NOT_IMAGES = /\.(txt|html?|xml|json|pdf|exe|dll|inf|ini|jar|css|js|png|jpe?g|gif|ico|docx?|bat|cfg|log)$/i;

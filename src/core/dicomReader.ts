@@ -1,5 +1,5 @@
 import dicomParser from 'dicom-parser';
-import { personalWords } from './identity';
+import { birthWords, cleanText, personalWords } from './identity';
 
 export type DicomSortMode =
   | 'pacs_auto'
@@ -323,6 +323,14 @@ function decodeRle(b: Uint8Array, n: number, bits: number): Uint8Array | Uint16A
   return out;
 }
 
+/** Noms, identifiants et médecins de l'en-tête, séquences comprises. */
+const PERSONAL = /^x(0010(0010|0020|1000|1001|1005|1060)|0008(0050|0090|009c|1048|1050|1060|1070)|0032(1032|1033)|00380010|0040(0006|a075|a123)|00400241)$/;
+function namesIn(d: dicomParser.DataSet, depth = 0): string[] {
+  return Object.values(d.elements).flatMap((e) =>
+    e.items ? (depth < 6 ? e.items.flatMap((i) => (i.dataSet ? namesIn(i.dataSet, depth + 1) : [])) : []) : (e.vr === 'PN' || PERSONAL.test(e.tag)) && e.length > 0 ? [d.string(e.tag) ?? ''] : []
+  );
+}
+
 /**
  * Lit et décode un fichier DICOM binaire (.dcm) avec prise en compte des syntaxes implicites/explicites
  * et du masquage des bits de superposition (BitsStored < BitsAllocated).
@@ -570,9 +578,7 @@ export async function parseDicomFile(
       studyDescription: (dataSet.string('x00081030') || '').trim(),
       studyDate: (dataSet.string('x00080020') || '').trim(),
       patientKey: (dataSet.string('x00100020') || '').trim(),
-      personal: personalWords(
-        ['x00100010', 'x00100020', 'x00101001', 'x00101005', 'x00101060', 'x00080090', 'x00081048', 'x00081050', 'x00081060', 'x00081070', 'x00321032', 'x00080050'].map((t) => dataSet.string(t))
-      ),
+      personal: opts.frame ? [] : [...new Set([...personalWords(namesIn(dataSet)), ...birthWords(dataSet.string('x00100030'))])],
     };
   } catch (err) {
     if (err instanceof UnsupportedCompression) throw err;
@@ -1003,6 +1009,10 @@ export async function parseDicomFiles(
     for (const part of splitContrasts(withoutCopies(group))) finalGroups.set(key + part.label, part);
   }
 
+  // Nettoyé dès la lecture : écran, dossiers et fichiers partent tous du même texte sans nom.
+  const personal = [...new Set(slices.flatMap((s) => s.personal))];
+  for (const s of slices) s.studyDescription = cleanText(s.studyDescription, personal);
+
   const resultSeries: ParsedDicomSeries[] = [];
 
   for (const [seriesKey, { slices: rawGroupSlices, label: contrast }] of finalGroups) {
@@ -1058,8 +1068,8 @@ export async function parseDicomFiles(
       seriesKey,
       seriesInstanceUID: first.seriesInstanceUID,
       seriesNumber: first.seriesNumber,
-      description: label,
-      bodyPartExamined: first.bodyPartExamined,
+      description: cleanText(label, personal) || `Série ${first.seriesNumber}`,
+      bodyPartExamined: cleanText(first.bodyPartExamined ?? '', personal) || undefined,
       modality: first.modality,
       anatomicalPlane: plane,
       width: first.columns,

@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { cleanText } from '../core/identity';
 import {
   Upload,
   FolderOpen,
@@ -650,7 +651,8 @@ export const CompressionStudio: React.FC<CompressionStudioProps> = ({
 
       setLastBuiltBytes(archiveBytes);
 
-      const safeFileName = `${composedCaseName}.tpack`;
+      const personal = [...new Set(seriesOptions.flatMap((o) => o.series.slices.flatMap((x) => x.personal)))];
+      const safeFileName = `${cleanText(composedCaseName, personal).replace(/\s+/g, '_') || 'CAS'}.tpack`;
 
       const saveToLocalIndexedDB = async () => {
         const loaded = await loadTPackFromBuffer(archiveBytes, true);
