@@ -18,6 +18,8 @@ import { AnnotatedSlice, AskBox, Floating, HelpPanel, TeachingPanel, Thumb, clea
 import { ReportPanel } from '../viewer/ReportPanel';
 import '../viewer/viewer.css';
 
+const REPORT_ENABLED = false;
+
 interface TPackViewerProps {
   archive: LoadedTPackArchive;
   /** Intégré dans un site qui affiche déjà le volet clinique : on ne le duplique pas. */
@@ -95,7 +97,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const [report, setReport] = useState<'none' | 'open' | 'hidden'>('none');
   const [canReport, setCanReport] = useState(false);
   useEffect(() => {
-    void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available));
+    // Envoi suspendu le temps de refaire le contrôle d'anonymisation.
+    if (REPORT_ENABLED) void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available));
   }, []);
   const [revealed, setRevealed] = useState(false);
   const [help, setHelp] = useState(false);
@@ -1095,7 +1098,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
           setReport((r) => (r === 'open' ? 'hidden' : r));
           return setTeaching((x) => !x);
         case 'report':
-          if (!canReport) return say('Pré-compte rendu : dans l’application, avec Claude Code installé');
+          if (!canReport) return say(REPORT_ENABLED ? 'Pré-compte rendu : dans l’application, avec Claude Code installé' : 'Pré-compte rendu suspendu : contrôle d’anonymisation en cours de correction');
           setTeaching(false);
           return setReport((r) => (r === 'open' ? 'hidden' : 'open'));
         case 'annotations': return setShowAnnotations((x) => !x);
