@@ -14,13 +14,19 @@ import {
   loadTPackFromFile,
 } from './core/tpackLoader';
 import { listCasesFromIndexedDB } from './core/caseLibraryDb';
+import { InstallButton, UpdateButton } from './components/DesktopApp';
 import { TPackViewer } from './components/TPackViewer';
 import { CompressionStudio } from './components/CompressionStudio';
 import { CaseLibraryView } from './components/CaseLibraryView';
 
 declare global {
   interface Window {
-    tpackDesktop?: { onOpenFile(cb: (file: { name: string; bytes: Uint8Array }) => void): void };
+    /** Présent uniquement dans les applications Mac et Windows. */
+    tpackDesktop?: {
+      onOpenFile(cb: (file: { name: string; bytes: Uint8Array }) => void): void;
+      onUpdate?(cb: (info: { full: boolean }) => void): void;
+      applyUpdate?(openExam?: { name: string; bytes: Uint8Array }): void;
+    };
   }
 }
 
@@ -316,6 +322,9 @@ export const App: React.FC = () => {
           </button>
         </div>
 
+        <div className="flex items-center gap-2">
+        <UpdateButton archive={loadedArchive} />
+        <InstallButton />
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
@@ -324,6 +333,7 @@ export const App: React.FC = () => {
           <FolderUp className="w-3.5 h-3.5 text-cyan-400" />
           <span className="hidden sm:inline">Ouvrir .tpack</span>
         </button>
+        </div>
       </header>
 
       {/* CORPS DE L'APPLICATION */}

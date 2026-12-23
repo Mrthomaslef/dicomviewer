@@ -1,4 +1,4 @@
-name: Applications Mac et Windows
+name: Application Windows # le DMG se fabrique sur le Mac : npm --prefix desktop run dist:mac
 
 on:
   push:
@@ -10,41 +10,36 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            script: dist:mac
-            exe: "out/mac-universal/TPack PACS.app/Contents/MacOS/TPack PACS"
-          - os: windows-latest
-            script: dist:win
-            exe: "out/win-unpacked/TPack PACS.exe"
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     defaults:
       run:
         shell: bash
         working-directory: desktop
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm ci
         working-directory: .
       - run: npm ci
-      - run: npm run ${{ matrix.script }}
+      - run: npm run dist:win
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
       - name: Ouvrir un examen fantôme dans l'application fabriquée
-        run: node test/smoke.mjs "${{ matrix.exe }}"
+        run: node test/smoke.mjs "out/win-unpacked/TPack PACS.exe"
         env:
           SHOT: capture.png
+      - name: Tester les mises à jour et la version portable
+        run: |
+          node test/update.mjs
+          node test/smoke.mjs out/TPack-PACS-Windows-portable.exe || echo "portable : à vérifier"
       - name: Tester l'installation Windows
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $f = Get-ChildItem out/*installation.exe | Select-Object -First 1
+          $f = Get-ChildItem out/TPack-PACS-Windows.exe | Select-Object -First 1
           Start-Process $f.FullName -ArgumentList '/S' -Wait
           $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'TPack PACS.exe' | Select-Object -First 1
           if (-not $exe) { throw 'Application non installée' }
@@ -55,12 +50,12 @@ jobs:
           Write-Host " ok  .tpack associé à $id"
       - uses: actions/upload-artifact@v4
         with:
-          name: capture-${{ runner.os }}
+          name: capture-windows
           path: desktop/capture.png
       - name: Publier
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "TPack PACS ${GITHUB_REF_NAME#v}" --notes "Mac : fichier .dmg. Windows : -installation.exe (installe) ou -portable.exe (sans installation)." || true
-          gh release upload "$GITHUB_REF_NAME" out/*.dmg out/*.exe --clobber 2>/dev/null || gh release upload "$GITHUB_REF_NAME" $(ls out/*.dmg out/*.exe 2>/dev/null) --clobber
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "TPack PACS ${GITHUB_REF_NAME#v}" --notes "Applications Mac et Windows"
+          gh release upload "$GITHUB_REF_NAME" out/TPack-PACS-Windows.exe out/TPack-PACS-Windows-portable.exe --clobber

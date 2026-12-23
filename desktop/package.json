@@ -1,7 +1,7 @@
 {
   "name": "tpack-pacs",
   "productName": "TPack PACS",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Lecteur d'imagerie .tpack",
   "author": "Thomas Lefevre",
@@ -9,7 +9,7 @@
   "scripts": {
     "web": "npm --prefix .. run build && node copy-web.mjs",
     "start": "electron .",
-    "test": "node test/smoke.mjs",
+    "test": "node test/smoke.mjs && node test/update.mjs",
     "dist:mac": "npm run web && electron-builder --mac --publish never",
     "dist:win": "npm run web && electron-builder --win --publish never"
   },
@@ -21,20 +21,70 @@
   "build": {
     "appId": "fr.thomaslefevre.tpackpacs",
     "productName": "TPack PACS",
-    "artifactName": "TPack-PACS-${version}-${os}.${ext}",
-    "directories": { "output": "out", "buildResources": "build" },
-    "files": ["main.cjs", "preload.cjs", "web/**/*"],
-    "electronLanguages": ["fr", "en"],
-    "fileAssociations": [{ "ext": "tpack", "name": "Examen TPack", "role": "Viewer" }],
+    "artifactName": "TPack-PACS-Mac.${ext}",
+    "directories": {
+      "output": "out",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "updater.cjs",
+      "update-key.pub",
+      "web/**/*"
+    ],
+    "electronLanguages": [
+      "fr",
+      "en"
+    ],
+    "fileAssociations": [
+      {
+        "ext": "tpack",
+        "name": "Examen TPack",
+        "role": "Viewer"
+      }
+    ],
     "mac": {
-      "target": [{ "target": "dmg", "arch": ["universal"] }],
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "universal"
+          ]
+        }
+      ],
       "category": "public.app-category.medical",
       "identity": "-",
       "hardenedRuntime": false
     },
-    "dmg": { "title": "TPack PACS" },
-    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }] },
-    "nsis": { "oneClick": true, "perMachine": false, "artifactName": "TPack-PACS-${version}-installation.${ext}" },
-    "portable": { "artifactName": "TPack-PACS-${version}-portable.${ext}" }
-  }
+    "dmg": {
+      "title": "TPack PACS"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "TPack-PACS-Windows.${ext}"
+    },
+    "portable": {
+      "artifactName": "TPack-PACS-Windows-portable.${ext}"
+    },
+    "publish": null
+  },
+  "minShell": "2.1.0"
 }
