@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity, ArrowUpRight, ChevronDown, Circle, Columns2, Columns3, Contrast, Crosshair, Eye, FlipHorizontal2, FlipVertical2,
   Focus, GraduationCap, Grid2x2, Keyboard, Layers, Link2, Maximize, Maximize2, MoreHorizontal, MousePointer2, Move,
-  Pause, PanelLeft, Play, Rotate3d, RotateCcw, RotateCw, Ruler, Save, Scaling, Search, Spline, Square, Trash2, Type,
+  Pause, PanelLeft, Play, Rotate3d, RotateCcw, RotateCw, Ruler, Save, Scaling, Spline, Square, Trash2, Type,
   Undo2, Axis3d, X,
 } from 'lucide-react';
 import { LoadedTPackArchive, loadTPackFromFile } from '../core/tpackLoader';
@@ -990,12 +990,11 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         ))}
       </div>
       <div className="bar" role="toolbar" aria-label="Outils">
-        {btn(tool === 'pointer', 'pointer', 'Pointeur : défiler, sélectionner', <MousePointer2 />)}
+        {btn(tool === 'pointer', 'pointer', 'Pointeur', <MousePointer2 />)}
         <div className="split">
           {btn(tool === 'window', 'window', 'Fenêtrage', <Contrast />)}
           <button type="button" className="tb caret" title="Préréglages" aria-label="Préréglages" onClick={openPop('presets')}><ChevronDown /></button>
         </div>
-        {btn(tool === 'zoom', 'zoom', 'Zoom', <Search />, 'wide')}
         {btn(tool === 'pan', 'pan', 'Déplacer', <Move />, 'wide')}
         <hr />
         {btn(tool === 'line', 'line', 'Distance', <Ruler />, 'wide')}
