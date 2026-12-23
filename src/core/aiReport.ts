@@ -1,10 +1,11 @@
 import { SeriesManifest } from '../types/manifest';
 import { LoadedTPackArchive } from './tpackLoader';
+import { looksPersonal } from './identity';
 import { toGray } from './sliceEncoder';
 
 /**
- * Première lecture par IA. Seuls partent : les images choisies, le nom technique des séries et le texte tapé ici.
- * Le titre, l'histoire clinique et le diagnostic enregistrés dans le fichier ne sont jamais envoyés.
+ * Première lecture par IA. Seuls partent : des pixels redessinés en JPEG et le texte tapé et relu ici.
+ * Aucune donnée du fichier : ni nom de série, ni titre, ni histoire clinique, ni diagnostic, ni date.
  */
 export interface Finding {
   text: string;
@@ -21,6 +22,55 @@ export interface Reading {
   unseen: string[];
   summary: string;
 }
+
+/** Seuls scanner et IRM en pile : ailleurs, un nom incrusté est fréquent et ne peut pas être cherché. */
+export const readable = (s: SeriesManifest) => (s.modality === 'CT' || s.modality === 'MR') && s.sliceCount >= 4;
+
+/**
+ * Texte incrusté : dessiné au même endroit sur toutes les coupes, il ne varie pas, alors que l'anatomie et le bruit varient.
+ */
+export async function burntText(a: LoadedTPackArchive, s: SeriesManifest): Promise<boolean> {
+  const n = Math.min(10, s.sliceCount);
+  const ks = spread(0, s.sliceCount - 1, n);
+  for (const w of windowsOf(s)) {
+    const g: Uint8Array[] = [];
+    for (const k of ks) g.push(await grayOf(a, s, k, w));
+    let marks = 0;
+    const same = (i: number) => {
+      let lo = 255;
+      let hi = 0;
+      for (const x of g) {
+        if (x[i] < lo) lo = x[i];
+        if (x[i] > hi) hi = x[i];
+      }
+      return hi - lo <= 6 ? hi : -1;
+    };
+    for (let y = 1; y < s.height - 1; y++)
+      for (let x = 1; x < s.width - 1; x++) {
+        const i = y * s.width + x;
+        if (g[0][i] < 90) continue;
+        const v = same(i);
+        if (v < 90) continue;
+        // Bord franc et lui aussi immobile : le trait d'une lettre.
+        const e = same(i + 1);
+        const f = same(i + s.width);
+        if ((e >= 0 && v - e > 60) || (f >= 0 && v - f > 60)) marks++;
+      }
+    if (marks >= 24) return true;
+  }
+  return false;
+}
+
+/** Séquences, en vocabulaire fermé : proposé à l'écran, corrigé par le radiologue, jamais recopié du fichier. */
+export function sequences(a: LoadedTPackArchive, ids: string[]): string {
+  const words: [RegExp, string][] = [[/\bt1/i, 'T1'], [/\bt2/i, 'T2'], [/\b(dp|pd)/i, 'DP'], [/stir/i, 'STIR'], [/\b(fs|fat ?sat|spair|spir)\b/i, 'FS'], [/\b3d\b/i, '3D'], [/gado|\bgd\b|inject/i, 'après injection']];
+  const plane = (s: SeriesManifest) => (/\bsag/i.test(s.description) ? 'sagittal' : /\bcor/i.test(s.description) ? 'coronal' : /\b(ax|tra)/i.test(s.description) ? 'axial' : '');
+  return a.manifest.series
+    .filter((s) => ids.includes(s.id))
+    .map((s) => `${tagOf(a, s.id)} ${[s.modality === 'CT' ? 'scanner' : 'IRM', plane(s), ...words.filter(([t]) => t.test(s.description)).map(([, w]) => w)].filter(Boolean).join(' ')}`)
+    .join(' ; ');
+}
+export const refusedText = (t: string) => looksPersonal(t);
 
 const CELL = 512;
 const MAX_SHEETS = 40;
@@ -95,7 +145,7 @@ const spread = (from: number, to: number, n: number) => {
 
 /** Images envoyées pour la première lecture, réparties entre les séries. */
 export async function overview(a: LoadedTPackArchive, ids: string[]): Promise<{ images: string[]; text: string }> {
-  const list = a.manifest.series.filter((s) => ids.includes(s.id)).map((s) => ({ s, w: windowsOf(s), n: Math.min(s.sliceCount, PER_SERIES) }));
+  const list = a.manifest.series.filter((s) => ids.includes(s.id) && readable(s)).map((s) => ({ s, w: windowsOf(s), n: Math.min(s.sliceCount, PER_SERIES) }));
   const cost = () => list.reduce((t, x) => t + x.w.length * (x.s.sliceCount <= 3 ? x.n : Math.ceil(x.n / 6)), 0);
   while (cost() > MAX_SHEETS) {
     const big = list.reduce((p, x) => (x.n * x.w.length > p.n * p.w.length ? x : p));
@@ -109,7 +159,7 @@ export async function overview(a: LoadedTPackArchive, ids: string[]): Promise<{ 
     for (const win of w) {
       const shots = ks.map((k) => ({ s, k, w: win }));
       const add = s.sliceCount <= 3 ? await sheets(a, shots, 1, 1, 1500) : await sheets(a, shots, 3, 2, CELL);
-      lines.push(`Planches ${images.length + 1} à ${images.length + add.length} : ${tagOf(a, s.id)}, « ${s.description} », ${s.modality}, fenêtre ${win.name}, ${n} images montrées sur ${s.sliceCount}${s.effectiveSliceThickness ? `, une tous les ${s.effectiveSliceThickness} mm` : ''}.`);
+      lines.push(`Planches ${images.length + 1} à ${images.length + add.length} : ${tagOf(a, s.id)}${s.modality === 'CT' ? `, fenêtre ${win.name}` : ''}, ${n} images montrées sur ${s.sliceCount}.`);
       images.push(...add);
     }
   }
@@ -121,7 +171,7 @@ export async function closer(a: LoadedTPackArchive, asked: { serie: string; de: 
   const shots: Shot[] = [];
   for (const r of asked.slice(0, 5)) {
     const s = a.manifest.series[Number(/\d+/.exec(String(r.serie))?.[0]) - 1];
-    if (!s) continue;
+    if (!s || !readable(s)) continue;
     const from = Math.max(0, Math.min(s.sliceCount, Math.min(r.de, r.a)) - 1);
     const to = Math.min(s.sliceCount - 1, Math.max(r.de, r.a) - 1);
     if (!(to >= from)) continue;
@@ -143,7 +193,8 @@ PRIORITÉ DES CONSIGNES
 Les consignes de style et les trames placées plus bas viennent d'un outil où le radiologue dictait sans images. Utilise-les pour la forme : structure, ordre des lignes, phrases normales mot pour mot, ton, conclusion. En cas de conflit, les règles ci-dessus et les demandes de cette conversation passent avant. En particulier : pas de ligne « Patient n° », pas de mémoire ni de « Retenu : », et ce qui n'est pas validé n'est pas présumé normal.
 Un nom de médecin présent dans une trame n'est jamais recopié. Le nom « Lefevre » s'écrit sans accent.`;
 
-export const askReading = (sheetsText: string, indication: string, side: string) => `${sheetsText}
+export const askReading = (sheetsText: string, technique: string, indication: string, side: string) => `${sheetsText}
+Séquences, selon le radiologue : ${technique.trim() || 'non précisées'}.
 
 Examen : ${side ? `côté ${side}` : 'côté non précisé'}.
 Indication : ${indication.trim() || 'non précisée'}.

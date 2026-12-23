@@ -21,6 +21,10 @@ function framesFor(text, modality) {
   return (kept.length ? kept.join('\n') : text).slice(0, 120_000);
 }
 
+/** Version de la règle d'anonymisation exigée. Une interface plus ancienne ne la connaît pas : elle est refusée. */
+const RULE = 2;
+const PERSONAL = /\^|\d{7,}|\b\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}\b|\b(?:19|20)\d{2}-\d{2}-\d{2}\b/;
+
 class Assistant {
   constructor(store) {
     this.settings = path.join(store, 'compte-rendu.json');
@@ -52,10 +56,12 @@ class Assistant {
     return [rules && `\n\n===== CONSIGNES DE STYLE DU RADIOLOGUE =====\n${rules}`, frames && `\n\n===== TRAMES DU RADIOLOGUE =====\n${framesFor(frames, modality)}`].filter(Boolean).join('');
   }
   status() {
-    return { available: Boolean(findClaude()), style: Boolean(this.folder()) };
+    return { available: Boolean(findClaude()), style: Boolean(this.folder()), rule: RULE };
   }
-  start({ system, modality }) {
+  start({ system, modality, proof } = {}) {
     this.stop();
+    // Second verrou, indépendant du panneau : sans preuve, Claude n'est même pas lancé.
+    if (proof?.ok !== true || proof.rule !== RULE || !['CT', 'MR'].includes(modality)) return;
     fs.mkdirSync(this.cwd, { recursive: true });
     const env = { ...process.env };
     for (const k of ['ELECTRON_RUN_AS_NODE', 'CLAUDECODE']) delete env[k];
@@ -100,7 +106,9 @@ class Assistant {
     clearTimeout(w.timer);
     w.resolve(reply);
   }
-  ask({ text, images }) {
+  ask({ text, images, confirmed } = {}) {
+    if (images?.length && confirmed !== true) return Promise.resolve({ error: 'Images non confirmées : rien n’a été envoyé.' });
+    if (PERSONAL.test(String(text))) return Promise.resolve({ error: 'Texte refusé : date complète, numéro long ou nom. Rien n’a été envoyé.' });
     if (!this.child) return Promise.resolve({ error: 'Conversation interrompue. Relancez la lecture.' });
     if (this.waiting) return Promise.resolve({ error: 'Une réponse est déjà en cours.' });
     const content = (images || []).slice(0, 60).map((data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: String(data) } }));
@@ -128,4 +136,4 @@ function explain(t) {
   return 'Claude n’a pas pu répondre. Vérifiez la connexion internet puis réessayez.';
 }
 
-module.exports = { Assistant, framesFor };
+module.exports = { Assistant, framesFor, RULE };

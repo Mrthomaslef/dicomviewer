@@ -1,0 +1,37 @@
+// Second verrou, dans l'application : un faux Claude note tout lancement. Rien ne doit lui parvenir sans preuve ni confirmation.
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+if (process.platform === 'win32') process.exit(0);
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tpack-envoi-'));
+const log = path.join(dir, 'recu.txt');
+const fake = path.join(dir, 'claude');
+fs.writeFileSync(fake, `#!/usr/bin/env node\nconst fs=require('fs');fs.appendFileSync(${JSON.stringify(log)},'LANCE\\n');require('readline').createInterface({input:process.stdin}).on('line',(l)=>{fs.appendFileSync(${JSON.stringify(log)},l+'\\n');console.log(JSON.stringify({type:'result',result:'reçu'}))});`, { mode: 0o755 });
+process.env.TPACK_CLAUDE = fake;
+const { Assistant, RULE } = createRequire(import.meta.url)(process.argv[2] ?? '../desktop/ai.cjs');
+const got = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '');
+let bad = 0;
+const ok = (n, c) => { if (!c) bad++; console.log(c ? ' ok ' : 'FAIL', n); };
+const good = { rule: RULE, ok: true };
+const attempt = async (name, start, ask, passes = false) => {
+  fs.rmSync(log, { force: true });
+  const a = new Assistant(dir);
+  a.start(start);
+  const r = await a.ask(ask);
+  await new Promise((x) => setTimeout(x, 150));
+  a.stop();
+  ok(`${name} : ${passes ? 'part' : 'rien ne part'}`, passes ? r.text === 'reçu' : Boolean(r.error) && !got().includes('SECRET'));
+};
+const image = { text: 'lecture', images: ['SECRETIMAGE'], confirmed: true };
+await attempt('interface 2.3.0, sans preuve', { system: 's', modality: 'CT' }, { text: 'SECRET', images: ['SECRETIMAGE'] });
+await attempt('preuve d’une ancienne règle', { system: 's', modality: 'CT', proof: { rule: 1, ok: true } }, image);
+await attempt('contrôle négatif', { system: 's', modality: 'CT', proof: { rule: RULE, ok: false } }, image);
+await attempt('radiographie', { system: 's', modality: 'DX', proof: good }, image);
+await attempt('images non confirmées', { system: 's', modality: 'CT', proof: good }, { ...image, confirmed: false });
+await attempt('date complète dans le texte', { system: 's', modality: 'CT', proof: good }, { text: 'SECRET né le 01/01/1980', images: [] });
+await attempt('numéro long dans le texte', { system: 's', modality: 'CT', proof: good }, { text: 'SECRET 8012345678', images: [] });
+await attempt('preuve et confirmation', { system: 's', modality: 'CT', proof: good }, image, true);
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(bad ? `${bad} échec(s)` : 'Verrou de l’application : bon');
+process.exit(bad ? 1 : 0);

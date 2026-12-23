@@ -2,6 +2,7 @@ import { unzipSync } from 'fflate';
 import { PedagogicalManifest, SeriesManifest } from '../types/manifest';
 import { ParsedDicomSeries, ParsedDicomSlice, UnsupportedCompression, parseDicomFile, parseDicomFiles } from './dicomReader';
 import { Frame, FrameStore, LoadedTPackArchive } from './tpackLoader';
+import { IDENTITY_RULE } from './identity';
 import { jobOf, readInt16, toGray } from './sliceEncoder';
 import { NamedJob, writeTPack } from './tpackWriter';
 
@@ -170,13 +171,14 @@ async function toArchive(series: ParsedDicomSeries[], studies: string[]): Promis
     seriesMap[id] = { manifest: m };
   });
   const main = series.reduce((a, b) => (b.slices.length > a.slices.length ? b : a)).slices[0];
+  const why = [...new Set(series.flatMap((s) => s.slices.flatMap((x) => x.identity)))].slice(0, 12);
   const manifest: PedagogicalManifest = {
     formatVersion: '1.1',
     caseId: await examId(studies.join('|')),
     title: main.studyDescription || series[0].description,
     modality: main.modality,
     anatomicalRegion: series.find((s) => s.bodyPartExamined)?.bodyPartExamined,
-    ...(series.some((s) => s.slices.some((x) => x.identified)) ? { identified: true } : {}),
+    identity: { rule: IDENTITY_RULE, ok: why.length === 0, ...(why.length ? { why } : {}) },
     series: manifests,
   };
   return {

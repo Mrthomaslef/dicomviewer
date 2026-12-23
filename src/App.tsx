@@ -33,10 +33,10 @@ declare global {
       onUpdateProgress?(cb: (ratio: number) => void): void;
       /** Depuis la 2.3 : Claude Code installé sur cet ordinateur. */
       ai?: {
-        status(): Promise<{ available: boolean; style: boolean }>;
+        status(): Promise<{ available: boolean; style: boolean; rule?: number }>;
         setup(): Promise<{ style: boolean }>;
-        start(o: { system: string; modality: string }): Promise<void>;
-        ask(o: { text: string; images: string[] }): Promise<{ text?: string; error?: string }>;
+        start(o: { system: string; modality: string; proof: { rule: number; ok: boolean } }): Promise<void>;
+        ask(o: { text: string; images: string[]; confirmed: boolean }): Promise<{ text?: string; error?: string }>;
         stop(): Promise<void>;
       };
     };

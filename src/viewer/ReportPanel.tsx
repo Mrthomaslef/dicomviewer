@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Crosshair, ImagePlus, Plus, RotateCcw, Send, Square, X } from 'lucide-react';
+import { IDENTITY_RULE, proven } from '../core/identity';
 import { LoadedTPackArchive } from '../core/tpackLoader';
 import {
-  Reading, SYSTEM, askChange, askConclusion, askDraft, askReading, closer, copyReport, overview, parseJson, split, tagOf, toReading,
+  Reading, SYSTEM, askChange, askConclusion, askDraft, askReading, burntText, closer, copyReport, overview, parseJson, readable, refusedText,
+  sequences, split, tagOf, toReading,
 } from '../core/aiReport';
 
 interface Props {
@@ -17,12 +19,17 @@ interface Props {
 /** Pré-compte rendu : lecture par IA, validation de chaque anomalie par le radiologue, rédaction, puis échange. */
 export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture, onClose }) => {
   const ai = window.tpackDesktop!.ai!;
-  const { series } = archive.manifest;
+  const { identity } = archive.manifest;
+  const allowed = proven(identity);
+  const series = archive.manifest.series.filter(readable);
   const [style, setStyle] = useState(true);
   const [indication, setIndication] = useState('');
   const [side, setSide] = useState('');
   const [picked, setPicked] = useState(() => new Set(series.filter((s) => !/local|scout|survey|topo|repérage/i.test(s.description)).map((s) => s.id)));
-  const [agreed, setAgreed] = useState(false);
+  const [technique, setTechnique] = useState(() => sequences(archive, series.map((s) => s.id)));
+  /** Images exactes sur le point de partir, montrées avant chaque envoi. */
+  const [leaving, setLeaving] = useState<{ images: string[]; text: string; answer(ok: boolean): void } | null>(null);
+  const [seen, setSeen] = useState(false);
   const [busy, setBusy] = useState('');
   const [since, setSince] = useState(0);
   const [, tick] = useState(0);
@@ -65,7 +72,15 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
     setSince(Date.now());
     setError('');
     const ask = async (text: string, images: string[] = []) => {
-      const r = await ai.ask({ text, images });
+      if (!allowed) throw new Error('Anonymisation non prouvée : rien n’a été envoyé.');
+      if (images.length) {
+        setSeen(false);
+        const ok = await new Promise<boolean>((answer) => setLeaving({ images, text, answer }));
+        setLeaving(null);
+        if (id !== run.current) throw new Error('');
+        if (!ok) throw new Error('Envoi annulé : rien n’est parti.');
+      }
+      const r = await ai.ask({ text, images, confirmed: images.length > 0 });
       if (id !== run.current) throw new Error('');
       if (r.error !== undefined) throw new Error(r.error);
       return r.text!;
@@ -79,17 +94,25 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
   };
   const stop = () => {
     run.current++;
+    leaving?.answer(false);
+    setLeaving(null);
     setBusy('');
     void ai.stop();
   };
   const read = () =>
     work('Préparation des images', async (ask) => {
       const id = run.current;
+      if (refusedText(`${indication} ${technique}`)) throw new Error('L’indication ou les séquences contiennent une date complète, un numéro long ou un nom : retirez-les.');
+      setBusy('Recherche de texte incrusté');
+      for (const s of series.filter((x) => picked.has(x.id))) {
+        if (await burntText(archive, s)) throw new Error(`Du texte semble incrusté dans ${tagOf(archive, s.id)} (${s.description}) : rien n’a été envoyé. Décochez cette série ou utilisez une copie sans texte.`);
+      }
+      setBusy('Préparation des images');
       const first = await overview(archive, [...picked]);
       if (id !== run.current) return;
-      await ai.start({ system: SYSTEM, modality: series.find((s) => picked.has(s.id))!.modality });
-      setBusy(`Lecture de ${first.images.length} planches`);
-      const wish = parseJson<{ a_revoir?: { serie: string; de: number; a: number }[] }>(await ask(askReading(first.text, indication, side), first.images));
+      await ai.start({ system: SYSTEM, modality: series.find((s) => picked.has(s.id))!.modality, proof: { rule: IDENTITY_RULE, ok: allowed } });
+      setBusy('Lecture');
+      const wish = parseJson<{ a_revoir?: { serie: string; de: number; a: number }[] }>(await ask(askReading(first.text, technique, indication, side), first.images));
       const images = await closer(archive, Array.isArray(wish.a_revoir) ? wish.a_revoir : []);
       setBusy('Relecture des zones clés');
       setReading(toReading(archive, await ask(askConclusion, images)));
@@ -104,7 +127,9 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
   const send = () => {
     const text = message.trim();
     if (!text || busy) return;
+    if (refusedText(text)) return setError('Message non envoyé : il contient une date complète, un numéro long ou un nom.');
     const shot = withImage ? capture() : null;
+    if (withImage && !shot) return setError('Cette image ne peut pas être jointe : seuls les scanners et IRM en coupes sont acceptés.');
     setMessage('');
     setWithImage(false);
     setChat((c) => [...c, { me: true, text: shot ? `${text}\n(${shot.label})` : text }]);
@@ -139,8 +164,14 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
         </div>
       </header>
 
-      {archive.manifest.identified ? (
-        <p className="warn">Ce fichier porte l’identité d’un patient. Ouvrez une copie anonymisée pour utiliser l’IA.</p>
+      {!allowed ? (
+        <>
+          <p className="warn">{identity?.rule === IDENTITY_RULE ? 'Envoi refusé : ce fichier n’est pas entièrement anonymisé.' : 'Envoi refusé : identité non contrôlée pour cet examen.'}</p>
+          {identity?.rule === IDENTITY_RULE && <><h4>Champs à vider</h4><ul>{(identity.why ?? []).map((w) => <li key={w}>{w}</li>)}</ul></>}
+          <p>Ouvrez ou réimportez le DICOM anonymisé.</p>
+        </>
+      ) : series.length === 0 ? (
+        <p className="warn">Envoi refusé : seuls les scanners et IRM d’au moins 4 coupes sont acceptés.</p>
       ) : (
         <>
           {!reading && (
@@ -149,6 +180,7 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
               <div className="seg" role="group" aria-label="Côté">
                 {[['droit', 'Droit'], ['gauche', 'Gauche'], ['', 'Sans côté']].map(([k, l]) => <button type="button" key={l} aria-pressed={side === k} onClick={() => setSide(k)}>{l}</button>)}
               </div>
+              <label>Séquences<textarea rows={2} value={technique} disabled={Boolean(busy)} onChange={(e) => setTechnique(e.target.value)} /></label>
               <fieldset disabled={Boolean(busy)}>
                 <legend>Séries à lire</legend>
                 {series.map((s) => (
@@ -161,11 +193,7 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
               {!style && (
                 <button type="button" className="jump" onClick={async () => setStyle((await ai.setup()).style)}>Choisir le dossier de vos CR types</button>
               )}
-              <label className="tick agree">
-                <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-                <span>Examen anonymisé, y compris sur les images. Elles seront envoyées à Claude (Anthropic).</span>
-              </label>
-              {!busy && <button type="button" className="reveal" disabled={!agreed || !picked.size} onClick={() => void read()}>Lire l’examen</button>}
+              {!busy && <button type="button" className="reveal" disabled={!picked.size} onClick={() => void read()}>Préparer les images</button>}
             </>
           )}
 
@@ -230,6 +258,22 @@ export const ReportPanel: React.FC<Props> = ({ archive, hidden, onGoTo, capture,
             </form>
           )}
         </>
+      )}
+      {leaving && (
+        <div className="leave" role="dialog" aria-label="Images à envoyer">
+          <header>
+            <b>{leaving.images.length} image{leaving.images.length > 1 ? 's' : ''} à envoyer à Claude (Anthropic)</b>
+            <button type="button" className="jump" onClick={() => leaving.answer(false)}>Annuler</button>
+          </header>
+          <div className="sheets">
+            {leaving.images.map((x, i) => <img key={i} src={`data:image/jpeg;base64,${x}`} alt={`Image ${i + 1}`} />)}
+            <details><summary>Texte envoyé avec les images</summary><pre>{leaving.text}</pre></details>
+          </div>
+          <footer>
+            <label className="tick"><input type="checkbox" checked={seen} onChange={(e) => setSeen(e.target.checked)} /><span>J’ai regardé ces images : aucun nom, date de naissance ni numéro.</span></label>
+            <button type="button" className="reveal" disabled={!seen} onClick={() => leaving.answer(true)}>Envoyer</button>
+          </footer>
+        </div>
       )}
     </aside>
   );

@@ -1,4 +1,5 @@
 import dicomParser from 'dicom-parser';
+import { checkIdentity } from './identity';
 
 export type DicomSortMode =
   | 'pacs_auto'
@@ -53,8 +54,8 @@ export interface ParsedDicomSlice {
   studyDescription: string;
   studyDate: string;
   patientKey: string;
-  /** L'en-tête contient un nom, une date de naissance ou un IPP. */
-  identified: boolean;
+  /** Champs qui empêchent de tenir le fichier pour anonymisé. Vide : anonymisation prouvée. */
+  identity: string[];
 }
 
 export type AnatomicalPlane = 'AXIAL' | 'CORONAL' | 'SAGITTAL';
@@ -322,12 +323,6 @@ function decodeRle(b: Uint8Array, n: number, bits: number): Uint8Array | Uint16A
   return out;
 }
 
-function carriesIdentity(name = '', birth = '', id = ''): boolean {
-  const n = name.replace(/[\^=_\s]+/g, ' ').trim();
-  const neutral = !/\p{L}{2}/u.test(n) || /anon|cas\b|case|test|fant[oô]me|phantom|patient|inconnu|unknown|removed|deleted|xxx|^no ?name|^sans nom/i.test(n);
-  return !neutral || (/^\d{8}$/.test(birth.trim()) && !/^(1900|0000)|0101$/.test(birth.trim())) || /^80\d{8}$/.test(id.trim());
-}
-
 /**
  * Lit et décode un fichier DICOM binaire (.dcm) avec prise en compte des syntaxes implicites/explicites
  * et du masquage des bits de superposition (BitsStored < BitsAllocated).
@@ -357,6 +352,19 @@ export async function parseDicomFile(
     const pixelDataElement = dataSet.elements.x7fe00010;
     if (!pixelDataElement) {
       return null;
+    }
+    let identity: string[] = [];
+    if (opts.headerOnly && frame === 0) {
+      // Rien ne doit se cacher après l'image : si sa fin n'est pas celle du fichier, tout est relu.
+      const end = pixelDataElement.length === 0xffffffff || pixelDataElement.encapsulatedPixelData || pixelDataElement.hadUndefinedLength ? -1 : pixelDataElement.dataOffset + pixelDataElement.length;
+      if (end === file.size) identity = checkIdentity(dataSet, true);
+      else {
+        try {
+          identity = checkIdentity(dicomParser.parseDicom(new Uint8Array(await file.arrayBuffer())), true);
+        } catch {
+          identity = ['fichier incomplet ou illisible en entier'];
+        }
+      }
     }
 
     const rows = dataSet.uint16('x00280010') || 256;
@@ -576,7 +584,7 @@ export async function parseDicomFile(
       studyDescription: (dataSet.string('x00081030') || '').trim(),
       studyDate: (dataSet.string('x00080020') || '').trim(),
       patientKey: (dataSet.string('x00100020') || '').trim(),
-      identified: carriesIdentity(dataSet.string('x00100010'), dataSet.string('x00100030'), dataSet.string('x00100020')),
+      identity,
     };
   } catch (err) {
     if (err instanceof UnsupportedCompression) throw err;
@@ -591,7 +599,7 @@ export async function parseDicomFrames(file: File, headerOnly: boolean): Promise
   const out = [first];
   for (let frame = 1; frame < first.frameCount; frame++) {
     const next = await parseDicomFile(file, { headerOnly, frame });
-    if (next) out.push(next);
+    if (next) out.push({ ...next, identity: first.identity });
   }
   return out;
 }

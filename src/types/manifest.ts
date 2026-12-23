@@ -8,8 +8,8 @@ export interface PedagogicalManifest {
   diagnosis?: string;
   keySliceIndex?: number;
   keyWindowKey?: string;
-  /** Le DICOM d'origine portait une identité (elle n'est pas gardée) : l'envoi à une IA est alors refusé. */
-  identified?: boolean;
+  /** Résultat du contrôle strict fait à la lecture du DICOM (src/core/identity.ts). Absent : jamais contrôlé, donc pas d'envoi. */
+  identity?: { rule: number; ok: boolean; why?: string[] };
   series: SeriesManifest[];
 }
 

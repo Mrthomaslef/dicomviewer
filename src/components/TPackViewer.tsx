@@ -6,6 +6,8 @@ import {
   Undo2, Axis3d, X,
 } from 'lucide-react';
 import { LoadedTPackArchive } from '../core/tpackLoader';
+import { IDENTITY_RULE } from '../core/identity';
+import { readable } from '../core/aiReport';
 import { SeriesManifest } from '../types/manifest';
 import { Plane, PLANE_AXES, PLANE_LABEL, Vec3, add, cross, dot, len, mul, rotate, sub, unit } from '../viewer/geometry';
 import { Graphic, MprState, PackModel, Tool, Transform, View, distance, graphicKey, isDrawTool, newView, shownPlane } from '../viewer/model';
@@ -17,8 +19,6 @@ import { presetsOf, savePreset, domainOf } from '../viewer/window';
 import { AnnotatedSlice, AskBox, Floating, HelpPanel, TeachingPanel, Thumb, cleanName } from '../viewer/panels';
 import { ReportPanel } from '../viewer/ReportPanel';
 import '../viewer/viewer.css';
-
-const REPORT_ENABLED = false;
 
 interface TPackViewerProps {
   archive: LoadedTPackArchive;
@@ -97,8 +97,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
   const [report, setReport] = useState<'none' | 'open' | 'hidden'>('none');
   const [canReport, setCanReport] = useState(false);
   useEffect(() => {
-    // Envoi suspendu le temps de refaire le contrôle d'anonymisation.
-    if (REPORT_ENABLED) void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available));
+    // Une application plus ancienne ne vérifie pas elle-même la preuve d'anonymisation : pas d'envoi.
+    void window.tpackDesktop?.ai?.status().then((s) => setCanReport(s.available && s.rule === IDENTITY_RULE));
   }, []);
   const [revealed, setRevealed] = useState(false);
   const [help, setHelp] = useState(false);
@@ -1098,7 +1098,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
           setReport((r) => (r === 'open' ? 'hidden' : r));
           return setTeaching((x) => !x);
         case 'report':
-          if (!canReport) return say(REPORT_ENABLED ? 'Pré-compte rendu : dans l’application, avec Claude Code installé' : 'Pré-compte rendu suspendu : contrôle d’anonymisation en cours de correction');
+          if (!canReport) return say('Pré-compte rendu : dans l’application à jour, avec Claude Code installé');
           setTeaching(false);
           return setReport((r) => (r === 'open' ? 'hidden' : 'open'));
         case 'annotations': return setShowAnnotations((x) => !x);
@@ -1356,6 +1356,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, embedded }) => {
             const c = root.current?.querySelector<HTMLCanvasElement>(`[data-viewport="${i}"] > canvas`);
             if (!c || c.dataset.ready !== '1') return null;
             const m = model.manifest(v.seriesId);
+            if (!readable(m)) return null;
             return { image: c.toDataURL('image/jpeg', 0.9).split(',')[1], label: `S${series.indexOf(m) + 1} · ${v.mpr ? 'plan reconstruit' : v.slice + 1}` };
           }}
           onClose={() => setReport('hidden')}
