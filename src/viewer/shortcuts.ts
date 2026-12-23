@@ -4,7 +4,7 @@
  * - Chiffres : comparés à la touche physique (event.code), donc sans Maj en AZERTY, pavé numérique compris.
  */
 export type ActionId =
-  | 'preset1' | 'preset2' | 'preset3' | 'planeAx' | 'planeSag' | 'planeCor' | 'mprSwivel' | 'mpr3' | 'mip'
+  | 'preset1' | 'preset2' | 'preset3' | 'preset4' | 'planeAx' | 'planeSag' | 'planeCor' | 'mprSwivel' | 'mpr3' | 'mip'
   | 'pointer' | 'window' | 'zoom' | 'pan'
   | 'line' | 'angle' | 'ellipse' | 'arrow' | 'text' | 'calibrate' | 'undo' | 'redo' | 'delete' | 'graphics'
   | 'next' | 'prev' | 'next10' | 'prev10' | 'first' | 'last' | 'cine' | 'keySlice'
@@ -23,16 +23,17 @@ interface ActionDef {
 }
 
 export const ACTIONS: ActionDef[] = [
-  { id: 'preset1', group: 'Fenêtrage', label: 'Préréglage 1', keys: ['1'] },
-  { id: 'preset2', group: 'Fenêtrage', label: 'Préréglage 2', keys: ['2'] },
-  { id: 'preset3', group: 'Fenêtrage', label: 'Préréglage 3', keys: ['3'] },
+  { id: 'preset1', group: 'Fenêtrage', label: 'Os (scanner) ou standard', keys: ['1'] },
+  { id: 'preset2', group: 'Fenêtrage', label: 'Parties molles ou contrasté', keys: ['2'] },
+  { id: 'preset3', group: 'Fenêtrage', label: 'Poumon (scanner)', keys: ['3'] },
+  { id: 'preset4', group: 'Fenêtrage', label: 'Crâne (scanner)', keys: ['4'] },
   { id: 'window', group: 'Fenêtrage', label: 'Outil fenêtrage', keys: ['W'] },
   { id: 'invert', group: 'Fenêtrage', label: 'Inverser', keys: ['N', 'Alt+I'], vue: 'Alt+I' },
 
   { id: 'planeAx', group: 'MPR et MIP', label: 'Axial', keys: ['A'] },
   { id: 'planeSag', group: 'MPR et MIP', label: 'Sagittal', keys: ['S'] },
   { id: 'planeCor', group: 'MPR et MIP', label: 'Coronal', keys: ['C'] },
-  { id: 'mprSwivel', group: 'MPR et MIP', label: 'MPR : tourner le plan', keys: ['M'] },
+  { id: 'mprSwivel', group: 'MPR et MIP', label: 'MPR oblique', keys: ['M'] },
   { id: 'mpr3', group: 'MPR et MIP', label: 'MPR 3 plans', keys: ['Shift+M'] },
   { id: 'mip', group: 'MPR et MIP', label: 'MIP', keys: ['I'] },
   { id: 'slabUp', group: 'MPR et MIP', label: 'Épaisseur +', keys: ['+'] },

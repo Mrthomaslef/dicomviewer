@@ -23,6 +23,8 @@ export interface Controller {
   select(id: string | null): void;
   openMenu(i: number, x: number, y: number): void;
   maximize(i: number): void;
+  /** MPR 3 plans : met ce plan en grand. */
+  promote(i: number): void;
   slab(i: number, dir: number): void;
   ask(req: { kind: 'text' | 'calibrate'; x: number; y: number; graphic: Graphic }): void;
 }
@@ -412,11 +414,8 @@ export const Viewport = React.memo(function Viewport(props: Props) {
       return;
     }
     if (button === 2) {
-      // Maj + clic droit : zoom vers l'endroit pointé.
-      gesture.current = e.shiftKey
-        ? { kind: 'zoom', cx: x - tRef.current.vw / 2, cy: y - tRef.current.vh / 2 }
-        : { kind: 'scroll', acc: 0 };
-      if (e.shiftKey) setCursor('zoom-in');
+      // Clic droit maintenu : zoom vers l'endroit pointé. Sans mouvement : menu.
+      gesture.current = { kind: 'zoom', cx: x - tRef.current.vw / 2, cy: y - tRef.current.vh / 2 };
       return;
     }
     if (touch) {
@@ -430,7 +429,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
         ctl.openMenu(index, e.clientX, e.clientY);
       }, 520);
     }
-    if (space.current) {
+    if (space.current || (e.shiftKey && !touch)) {
       gesture.current = { kind: 'pan' };
       return;
     }
@@ -485,7 +484,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
       tool === 'window' || tool === 'pan'
         ? { kind: tool }
         : tool === 'zoom'
-        ? e.shiftKey ? { kind: 'pan' } : { kind: 'zoom', cx: 0, cy: 0 }
+        ? { kind: 'zoom', cx: 0, cy: 0 }
         : tool === 'swivel' && p.view.mpr && p.volume
         ? { kind: 'swivel' }
         : { kind: 'scroll', acc: 0 };
@@ -517,6 +516,8 @@ export const Viewport = React.memo(function Viewport(props: Props) {
       if (Math.hypot(x - start.current.x, y - start.current.y) < (start.current.touch ? 7 : 3)) return;
       start.current.moved = true;
       clearTimeout(longPress.current);
+      const k = gesture.current.kind;
+      if (k === 'zoom' || k === 'pan') setCursor(k === 'zoom' ? 'zoom-in' : 'grabbing');
     }
     const g = gesture.current;
     const tr = tRef.current;
@@ -528,7 +529,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
         const n = Math.trunc(g.acc / step);
         if (n) {
           g.acc -= n * step;
-          ctl.scroll(index, n, e.shiftKey);
+          ctl.scroll(index, n);
         }
         break;
       }
@@ -549,7 +550,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
         ctl.zoomBy(index, Math.exp(-dy * 0.008), g.cx, g.cy);
         break;
       case 'swivel': {
-        if (e.shiftKey) {
+        if (e.altKey) {
           const a0 = Math.atan2(prev.y - tr.vh / 2, prev.x - tr.vw / 2);
           const a1 = Math.atan2(y - tr.vh / 2, x - tr.vw / 2);
           ctl.rotatePlane(index, tr.p.n, -norm(a1 - a0));
@@ -608,12 +609,12 @@ export const Viewport = React.memo(function Viewport(props: Props) {
     const g = gesture.current;
     const p = live.current;
     gesture.current = { kind: 'none' };
-    if (g.kind === 'zoom') setCursor('');
+    if (g.kind === 'zoom' || g.kind === 'pan') setCursor('');
     if (loupe.current) {
       loupe.current = null;
       refresh((n) => n + 1);
     }
-    if (start.current.button === 2 && !start.current.moved && g.kind !== 'zoom' && e.type === 'pointerup') {
+    if (start.current.button === 2 && !start.current.moved && e.type === 'pointerup') {
       ctl.openMenu(index, e.clientX, e.clientY);
       return;
     }
@@ -794,7 +795,7 @@ export const Viewport = React.memo(function Viewport(props: Props) {
                 {`MPR ${mprName(view.mpr)}`}
               </span>
             )}
-            {view.mpr && !plane.oriented && <span className="vp-warn">{compact ? 'D/G non vérifiés' : 'Droite/gauche non vérifiée'}</span>}
+            {view.mpr && !plane.oriented && <span className="vp-warn">{compact ? 'L/R non vérifiés' : 'Côtés L et R non vérifiés'}</span>}
           </div>
           <div className="vp-tr">
             {!view.mpr && (

@@ -54,6 +54,8 @@ export interface Preset {
   /** null : fenêtre d'origine de la série. */
   wl: Wl | null;
   custom?: boolean;
+  /** Le fichier ne contient pas les densités nécessaires. */
+  missing?: boolean;
 }
 
 const STORE = 'tpack_presets_v1';
@@ -89,32 +91,35 @@ const CT = {
   bone: { label: 'Os', wl: { c: 400, w: 1800 } },
   soft: { label: 'Parties molles', wl: { c: 50, w: 350 } },
   lung: { label: 'Poumon', wl: { c: -600, w: 1500 } },
+  brain: { label: 'Crâne', wl: { c: 40, w: 80 } },
 };
 
-/** Les trois préréglages des touches 1, 2, 3. */
+/** Images 8 bits : nombre de niveaux de gris disponibles dans cette fenêtre, 0 si elle sort du fichier. */
+function levels(d: Domain, wl: Wl): number {
+  if (d.hd) return Infinity;
+  return d.known && covers(d, wl) ? wl.w / d.slope : 0;
+}
+
+/** Préréglages des touches 1 à 4. Scanner : os, parties molles, poumon, crâne. */
 export function presetsOf(archive: LoadedTPackArchive, s: SeriesManifest, currentKey: string): Preset[] {
   const has = (k: string) => s.availableWindows.some((w) => w.key === k);
   const first = s.availableWindows[0].key;
   let out: Preset[];
   if (s.modality === 'CT') {
-    const pick = (k: 'bone' | 'soft'): Preset => {
+    const pick = (k: keyof typeof CT): Preset => {
       const def = CT[k];
-      const key = has(k) ? k : first;
-      const d = domainOf(archive, s, key);
-      if (has(k) && !d.hd) return { label: def.label, windowKey: key, wl: null };
-      // Images 8 bits : une fenêtre plus large que celle du fichier n'afficherait que du gris vide.
-      if (!d.known || !covers(d, def.wl)) return { label: k === 'bone' ? 'Standard' : 'Contrasté', windowKey: key, wl: k === 'bone' ? null : relative(d, 0, 0.6) };
-      return { label: def.label, windowKey: key, wl: toStored(d, def.wl) };
+      if (has(k) && !domainOf(archive, s, k).hd) return { label: def.label, windowKey: k, wl: null };
+      // Parmi les fenêtres enregistrées, celle qui rend cette plage avec le plus de nuances.
+      const best = s.availableWindows
+        .map((w) => ({ key: w.key, d: domainOf(archive, s, w.key) }))
+        .map((x) => ({ ...x, n: levels(x.d, def.wl) }))
+        .reduce((a, b) => (b.n > a.n ? b : a));
+      if (best.n >= 40) return { label: def.label, windowKey: best.key, wl: toStored(best.d, def.wl) };
+      if (k === 'bone') return { label: 'Standard', windowKey: first, wl: null };
+      if (k === 'soft') return { label: 'Contrasté', windowKey: first, wl: relative(domainOf(archive, s, first), 0, 0.6) };
+      return { label: def.label, windowKey: first, wl: null, missing: true };
     };
-    const wide = has('bone') ? 'bone' : first;
-    const dw = domainOf(archive, s, wide);
-    out = [
-      pick('bone'),
-      pick('soft'),
-      dw.hd
-        ? { label: CT.lung.label, windowKey: wide, wl: toStored(dw, CT.lung.wl) }
-        : { label: 'Contrasté', windowKey: wide, wl: relative(dw, 0, 0.6) },
-    ];
+    out = [pick('bone'), pick('soft'), pick('lung'), pick('brain')];
   } else {
     const d = domainOf(archive, s, first);
     out = [

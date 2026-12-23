@@ -155,12 +155,11 @@ export function HelpPanel(props: { bindings: Bindings; onChange(b: Bindings | nu
             {[
               ['Molette', 'Défiler'],
               ['Molette maintenue', 'Fenêtrage'],
-              ['Clic droit', 'Menu, MPR 3 plans'],
-              ['Clic droit maintenu', 'Défiler'],
-              ['Maj + clic droit maintenu', 'Zoom'],
+              ['Clic droit', 'Menu'],
+              ['Clic droit maintenu', 'Zoom'],
+              ['Maj + clic gauche maintenu', 'Déplacer'],
               ['Ctrl + molette', 'Zoom'],
               ['Maj + molette', 'Décaler une série liée'],
-              ['Espace maintenu', 'Déplacer'],
               ['Double-clic', 'Agrandir la fenêtre'],
             ].map(([k, v]) => (
               <div className="row" key={k}><span>{v}</span><em>{k}</em></div>

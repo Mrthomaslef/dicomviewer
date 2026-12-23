@@ -161,7 +161,7 @@ export function geometryOf(s: SeriesManifest, cal: Calibration): SeriesGeometry 
 /** Lettre anatomique (LPS) de la direction dominante, avec une seconde lettre en oblique. */
 export function directionLabel(d: Vec3): string {
   const names: [string, string][] = [
-    ['G', 'D'],
+    ['L', 'R'],
     ['P', 'A'],
     ['S', 'I'],
   ];

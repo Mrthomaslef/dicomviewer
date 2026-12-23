@@ -1,13 +1,26 @@
 .ws {
   --bg: #0b0d10; --panel: #14171c; --line: #252a32; --ink: #e6e9ee; --dim: #8b94a3; --hi: #5bc0ff; --hi-bg: rgba(91, 192, 255, .16);
   position: relative; display: grid; width: 100%; height: 100%; overflow: hidden;
-  grid-template: 'bar bar bar' 44px 'strip grid teach' minmax(0, 1fr) / auto minmax(0, 1fr) auto;
+  grid-template: 'tabs tabs tabs' auto 'bar bar bar' 44px 'strip grid teach' minmax(0, 1fr) / auto minmax(0, 1fr) auto;
   background: var(--bg); color: var(--ink); font-size: 13px; touch-action: manipulation;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
 }
 .ws button { color: inherit; cursor: pointer; touch-action: manipulation; }
 .ws button:focus-visible { outline: 2px solid var(--hi); outline-offset: -2px; }
 .ws svg { width: 18px; height: 18px; stroke-width: 1.75; flex: none; }
+
+/* Onglets */
+.ws .tabs { grid-area: tabs; display: flex; gap: 2px; padding: 4px 8px 0; background: var(--bg); overflow-x: auto; scrollbar-width: none; }
+.ws .tabs::-webkit-scrollbar { display: none; }
+.ws .tab { display: flex; align-items: center; height: 28px; border-radius: 7px 7px 0 0; color: var(--dim); white-space: nowrap; }
+.ws .tab:hover { color: var(--ink); background: #11141a; }
+.ws .tab.on { color: var(--ink); background: var(--panel); box-shadow: inset 0 2px var(--hi); }
+.ws .tab > button { display: flex; align-items: center; gap: 7px; height: 100%; padding: 0 12px; font-weight: 500; }
+.ws .tab span { max-width: 150px; overflow: hidden; text-overflow: ellipsis; font-weight: 400; font-size: 12px; color: var(--dim); }
+.ws .tab > button:first-child:not(:last-child) { padding-right: 4px; }
+.ws .tab .x { padding: 0 8px 0 4px; opacity: .6; }
+.ws .tab .x:hover { opacity: 1; }
+.ws .tab .x svg { width: 13px; height: 13px; }
 
 /* Barre d'outils */
 .ws .bar { grid-area: bar; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
@@ -34,6 +47,13 @@
 
 /* Fenêtres d'image */
 .ws .grid { grid-area: grid; display: grid; gap: 1px; background: #2a3039; min-width: 0; min-height: 0; }
+/* MPR 3 plans : le principal occupe les deux tiers */
+.ws .grid.mpr { grid-template: repeat(2, minmax(0, 1fr)) / minmax(0, 2fr) minmax(0, 1fr); }
+.ws .grid.mpr > :first-child { grid-row: 1 / 3; }
+@media (orientation: portrait) {
+  .ws .grid.mpr { grid-template: minmax(0, 2fr) minmax(0, 1fr) / repeat(2, minmax(0, 1fr)); }
+  .ws .grid.mpr > :first-child { grid-row: 1; grid-column: 1 / 3; }
+}
 .ws .vp { position: relative; overflow: hidden; background: #000; touch-action: none; min-width: 0; min-height: 0; font-variant-numeric: tabular-nums; }
 .ws .vp > canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .ws .vp-frame { position: absolute; inset: 0; border: 1px solid transparent; pointer-events: none; opacity: .45; }
@@ -51,7 +71,7 @@
 .ws .vp-bar { border: 1px solid #c3cad5; border-top: 0; height: 6px; margin-top: 15px; display: flex; justify-content: center; align-items: flex-end; line-height: 1; padding-bottom: 7px; box-sizing: content-box; height: 0; }
 .ws .vp-warn { color: #d8b46a; font-size: 11px; white-space: nowrap; }
 .ws .vp-link { padding: 0 6px; border-radius: 4px; background: var(--hi-bg); color: var(--hi); font-size: 11px; }
-.ws .vp-side { position: absolute; font-size: 13px; font-weight: 600; color: #e9d8a6; text-shadow: 0 0 3px #000; pointer-events: none; }
+.ws .vp-side { position: absolute; font-size: 11px; font-weight: 600; color: #e9d8a6; text-shadow: 0 0 3px #000; pointer-events: none; }
 .ws .vp-side.l { left: 10px; top: 50%; transform: translateY(-50%); }
 .ws .vp-side.r { right: 22px; top: 50%; transform: translateY(-50%); }
 .ws .vp-side.t { top: 8px; left: 50%; transform: translateX(-50%); }
@@ -128,7 +148,7 @@
 
 /* Tactile : commandes plus grandes, menu « … » */
 @media (pointer: coarse) {
-  .ws { grid-template-rows: 50px minmax(0, 1fr); }
+  .ws { grid-template-rows: auto 50px minmax(0, 1fr); }
   .ws .tb { width: 42px; height: 42px; }
   .ws .tb.caret { width: 24px; }
   .ws .tb.touch { display: grid; }
@@ -143,8 +163,16 @@
 }
 
 /* Téléphone : image en haut, séries puis outils sous le pouce */
+@media (pointer: coarse) {
+  .ws .tab { height: 38px; }
+  .ws .tab .x { padding: 0 12px 0 6px; }
+}
+/* Petits écrans : la rangée d'onglets n'apparaît que si elle sert */
+@media (max-width: 760px), (max-height: 480px) {
+  .ws .tabs:not(.many) { display: none; }
+}
 @media (max-width: 760px) and (orientation: portrait) {
-  .ws { grid-template: 'grid' minmax(0, 1fr) 'strip' auto 'bar' auto / minmax(0, 1fr); }
+  .ws { grid-template: 'tabs' auto 'grid' minmax(0, 1fr) 'strip' auto 'bar' auto / minmax(0, 1fr); }
   .ws .bar { padding: 2px 6px max(4px, env(safe-area-inset-bottom)); border: 0; border-top: 1px solid var(--line); justify-content: space-between; }
   .ws .bar hr, .ws .tb.wide, .ws .grow, .ws .bar [data-act='reset'] { display: none; }
   .ws .tb.narrow, .ws .tb.touch { display: grid; }
@@ -159,7 +187,7 @@
 }
 /* Téléphone couché : la hauteur manque, pas la largeur */
 @media (max-height: 480px) and (orientation: landscape) {
-  .ws { grid-template-rows: 44px minmax(0, 1fr); }
+  .ws { grid-template-rows: auto 44px minmax(0, 1fr); }
   .ws .tb { height: 40px; }
   .ws .bar { padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right)); }
   .ws .tb.wide, .ws .bar [data-act='reset'] { display: none; }

@@ -35,7 +35,7 @@ await p.keyboard.press('Alt+Digit2');
 check('Alt+2 : deux images', (await p.locator('.vp').count()) === 2);
 await p.keyboard.press('Alt+Digit1');
 await p.keyboard.press('Shift+M');
-await p.waitForFunction(() => document.querySelectorAll('.vp').length === 4, null, { timeout: 60000 });
+await p.waitForFunction(() => document.querySelectorAll('.vp').length === 3, null, { timeout: 60000 });
 check('MPR 3 plans', true);
 // Fluidité : images par seconde pendant une rotation continue des trois plans
 await p.keyboard.press('m');

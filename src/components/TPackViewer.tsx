@@ -12,7 +12,7 @@ import { Volume, buildVolume } from '../viewer/volume';
 import { Controller, Viewport, space } from '../viewer/Viewport';
 import { ActionId, Bindings, comboOf, defaultBindings, loadBindings, prettyCombo, saveBindings } from '../viewer/shortcuts';
 import { presetsOf, savePreset, domainOf } from '../viewer/window';
-import { AnnotatedSlice, AskBox, Floating, HelpPanel, TeachingPanel, Thumb } from '../viewer/panels';
+import { AnnotatedSlice, AskBox, Floating, HelpPanel, TeachingPanel, Thumb, cleanName } from '../viewer/panels';
 import '../viewer/viewer.css';
 
 interface TPackViewerProps {
@@ -22,10 +22,29 @@ interface TPackViewerProps {
   embedded?: boolean;
 }
 
-type LayoutId = '11' | '12' | '13' | '22' | '23';
-const LAYOUTS: Record<LayoutId, [number, number]> = { '11': [1, 1], '12': [1, 2], '13': [1, 3], '22': [2, 2], '23': [2, 3] };
+type GridId = '11' | '12' | '13' | '22' | '23';
+/** mpr : un grand plan principal (fenêtre 0) et deux petits. */
+type LayoutId = GridId | 'mpr';
+const LAYOUTS: Record<GridId, [number, number]> = { '11': [1, 1], '12': [1, 2], '13': [1, 3], '22': [2, 2], '23': [2, 3] };
 const MPR_COLORS: Record<Plane, string> = { ax: '#5BC0FF', cor: '#8CE99A', sag: '#FFB454' };
 const SLAB_MM = [1, 2, 3, 5, 8, 10, 15, 20, 30, 40, 60, 80, 120];
+
+/** Chaque reconstruction vit dans son onglet ; « Visualisation » garde les images d'origine. */
+type ReconKind = 'mpr3' | 'oblique' | 'mip';
+interface Tab {
+  id: number;
+  kind: 'base' | ReconKind;
+  seriesId: string;
+}
+interface Desk {
+  views: View[];
+  layout: LayoutId;
+  active: number;
+  maxed: number | null;
+  tool: Tool;
+}
+const BASE = 0;
+const TAB_NAME: Record<Tab['kind'], string> = { base: 'Visualisation', mpr3: 'MPR', oblique: 'MPR oblique', mip: 'MIP' };
 
 let nextId = 1;
 const ids = new WeakMap<LoadedTPackArchive, number>();
@@ -67,17 +86,20 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
   const [bindings, setBindings] = useState<Bindings>(loadBindings);
   const [progress, setProgress] = useState<Record<string, number>>({});
   const [, bump] = useState(0);
+  const [tabs, setTabs] = useState<Tab[]>([{ id: BASE, kind: 'base', seriesId: series[0].id }]);
+  const [tabId, setTabId] = useState(BASE);
+  const desks = useRef(new Map<number, Desk>());
+  const tabCount = useRef(BASE);
   const volumes = useRef(new Map<string, Volume | Promise<Volume>>());
 
   // État lisible immédiatement par les gestes et le clavier, sans attendre le rendu.
-  const st = useRef({ views, layout, active, linked, graphics, tool, selected, fps });
-  Object.assign(st.current, { layout, active, linked, tool, selected, fps });
+  const st = useRef({ tabs, tabId, maxed, views, layout, active, linked, graphics, tool, selected, fps });
+  Object.assign(st.current, { tabs, tabId, maxed, layout, active, linked, tool, selected, fps });
   const setViews = useCallback((next: View[]) => {
     st.current.views = next;
     setViewsState(next);
   }, []);
   const history = useRef<{ undo: Graphic[][]; redo: Graphic[][] }>({ undo: [], redo: [] });
-  const beforeMpr = useRef<{ views: View[]; layout: LayoutId; active: number } | null>(null);
   const anchors = useRef<number[]>([]);
 
   const toastTimer = useRef(0);
@@ -228,6 +250,23 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       }
       setViews(cur().map((x, j) => (x.mpr && (j === i || (inGroup(v) && inGroup(x))) ? { ...x, mpr: { ...x.mpr, center: c } } : x)));
     };
+    const promote = (i: number) => {
+      if (i > 0) {
+        const side = (k: number) => {
+          const el = root.current?.querySelector(`[data-viewport="${k}"]`);
+          return el ? Math.min(el.clientWidth, el.clientHeight) : 1;
+        };
+        // Le cadrage suit la taille de la fenêtre.
+        const k = side(0) / side(i);
+        const vs = [...cur()];
+        const [a, b] = [vs[0], vs[i]];
+        vs[0] = { ...b, panX: b.panX * k, panY: b.panY * k };
+        vs[i] = { ...a, panX: a.panX / k, panY: a.panY / k };
+        setViews(vs);
+      }
+      st.current.active = 0;
+      setActive(0);
+    };
     const turn = (which: (v: View, j: number) => boolean, axis: Vec3, angle: number) =>
       setViews(
         cur().map((x, j) =>
@@ -301,7 +340,12 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         setPop(null);
         setMenu({ i, x, y });
       },
-      maximize: (i) => setMaxed((m) => (m === null && st.current.views.length > 1 ? i : null)),
+      // En MPR 3 plans, un petit plan devient d'abord le plan principal.
+      maximize: (i) => {
+        if (st.current.layout === 'mpr' && i > 0 && st.current.maxed === null) promote(i);
+        else setMaxed((m) => (m === null && cur().length > 1 ? i : null));
+      },
+      promote,
       slab: (i, dir) =>
         put(i, (v) => {
           if (v.mpr) {
@@ -314,24 +358,71 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     };
   }, [anchor, follow, linkKind, model, setViews, volumeOf]);
 
+  /* ---------- Onglets ---------- */
+  const place = useCallback(
+    (d: Desk) => {
+      Object.assign(st.current, { layout: d.layout, active: d.active, maxed: d.maxed, tool: d.tool });
+      setLayoutState(d.layout);
+      setActive(d.active);
+      setMaxed(d.maxed);
+      setTool(d.tool);
+      setCine(null);
+      setMenu(null);
+      setPop(null);
+      setSelected(null);
+      st.current.selected = null;
+      setViews(d.views);
+      anchor();
+    },
+    [anchor, setViews]
+  );
+  const store = useCallback(() => {
+    const { tabId: id, views: v, layout: l, active: a, maxed: m, tool: t } = st.current;
+    desks.current.set(id, { views: v, layout: l, active: a, maxed: m, tool: isDrawTool(t) ? 'pointer' : t });
+  }, []);
+  const updateTabs = useCallback((next: Tab[], id: number) => {
+    Object.assign(st.current, { tabs: next, tabId: id });
+    setTabs(next);
+    setTabId(id);
+  }, []);
+  const goTab = useCallback(
+    (id: number) => {
+      if (st.current.tabId === id) return;
+      const d = desks.current.get(id);
+      if (!d) return;
+      store();
+      updateTabs(st.current.tabs, id);
+      place(d);
+      // Un volume libéré entre-temps se recharge.
+      for (const v of d.views) if (v.mpr) void ensureVolume(v.seriesId, v.windowKey);
+    },
+    [ensureVolume, place, store, updateTabs]
+  );
+  const closeTab = useCallback(
+    (id: number) => {
+      if (id === BASE) return;
+      const list = st.current.tabs;
+      const at = list.findIndex((t) => t.id === id);
+      const rest = list.filter((t) => t.id !== id);
+      if (st.current.tabId === id) goTab((list[at - 1] ?? rest[0]).id);
+      desks.current.delete(id);
+      updateTabs(rest, st.current.tabId);
+    },
+    [goTab, updateTabs]
+  );
+  const kindNow = () => st.current.tabs.find((t) => t.id === st.current.tabId)!.kind;
+
   /* ---------- Séries et dispositions ---------- */
+  const openRecon = useRef<(kind: ReconKind, from: View, replace?: number) => Promise<void>>(async () => {});
   const showSeries = useCallback(
     (i: number, id: string) => {
       const vs = st.current.views;
       if (vs[i]?.seriesId === id && !vs[i].mpr) return;
-      if (vs[i]?.mpr && vs[i].mpr!.role !== 'free') {
-        // Quitter le groupe 3 plans avant de changer de série.
-        const back = beforeMpr.current;
-        beforeMpr.current = null;
-        if (back) {
-          setLayoutState(back.layout);
-          st.current.active = back.active;
-          setActive(back.active);
-          const next = back.views.map((v, j) => (j === back.active ? newView(model.manifest(id)) : v));
-          setViews(next);
-          anchor();
-          return;
-        }
+      const kind = kindNow();
+      if (kind !== 'base') {
+        // Dans un onglet de reconstruction, la nouvelle série est reconstruite de la même façon.
+        void openRecon.current(kind, { ...newView(model.manifest(id)), slice: Math.floor(model.manifest(id).sliceCount / 2) }, st.current.tabId);
+        return;
       }
       let v = newView(model.manifest(id));
       const other = vs.find((x, j) => j !== i && linkKind(x, v));
@@ -345,14 +436,11 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
   );
 
   const setLayout = useCallback(
-    (id: LayoutId) => {
+    (id: GridId) => {
       const [r, c] = LAYOUTS[id];
       const n = r * c;
-      let vs = st.current.views;
-      if (vs.some((v) => v.mpr && v.mpr.role !== 'free')) {
-        vs = beforeMpr.current?.views ?? [newView(series[0])];
-        beforeMpr.current = null;
-      }
+      goTab(BASE);
+      const vs = st.current.views;
       const next = vs.slice(0, n);
       // Complète avec les séries qui ne sont pas encore affichées, en commençant par le même plan.
       const plane = model.plane(vs[0].seriesId);
@@ -373,7 +461,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       setActive(a);
       anchor();
     },
-    [alignTo, anchor, linkKind, model, series, setViews]
+    [alignTo, anchor, goTab, linkKind, model, series, setViews]
   );
 
   /* ---------- MPR et MIP ---------- */
@@ -395,23 +483,6 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     },
     [model]
   );
-  const exitGroup = useCallback(() => {
-    const back = beforeMpr.current;
-    beforeMpr.current = null;
-    const group = st.current.views.find((v) => v.mpr);
-    if (!back) return;
-    const next = back.views.map((v) =>
-      group?.mpr && v.seriesId === group.seriesId ? { ...v, slice: sliceAt(v.seriesId, group.mpr.center) } : v
-    );
-    setLayoutState(back.layout);
-    st.current.active = back.active;
-    setActive(back.active);
-    setMaxed(null);
-    setTool('pointer');
-    setViews(next);
-    anchor();
-  }, [anchor, setViews, sliceAt]);
-
   const warnVolume = useCallback(
     (vol: Volume) => {
       if (vol.gap > 2.5) say(`Coupes tous les ${vol.gap.toFixed(1).replace('.', ',')} mm : reconstruction grossière`);
@@ -419,61 +490,71 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     [say]
   );
 
-  const toggleSwivel = useCallback(async () => {
-    const i = st.current.active;
-    const v = st.current.views[i];
-    if (v.mpr && v.mpr.role !== 'free') {
-      setTool((t) => (t === 'swivel' ? 'pointer' : 'swivel'));
-      return;
+  /** Prépare une reconstruction de la vue `from`, dans un nouvel onglet ou à la place de `replace`. */
+  openRecon.current = async (kind, from, replace) => {
+    const s = model.manifest(from.seriesId);
+    const refuse = (why: string) => say(`${TAB_NAME[kind]} indisponible · ${why}`);
+    const why = model.whyNoVolume(from.seriesId);
+    let desk: Desk;
+    const clean: View = { ...newView(s), windowKey: from.windowKey, wl: from.wl, invert: from.invert, slice: from.slice };
+    if (kind === 'mip') {
+      if (!from.mpr && s.sliceCount < 3) return refuse('Trop peu de coupes');
+      const step = model.geometry(s.id)?.step;
+      const slabN = Math.max(2, Math.min(s.sliceCount, step ? Math.round(10 / len(step)) : 5));
+      desk = { views: [{ ...clean, mpr: from.mpr && { ...from.mpr, role: 'free' }, slab: 'mip', slabN }], layout: '11', active: 0, maxed: null, tool: 'pointer' };
+    } else {
+      if (why) return refuse(why);
+      const origin = st.current.tabId;
+      const vol = await ensureVolume(s.id, from.windowKey);
+      if (!vol || st.current.tabId !== origin) return;
+      const geo = model.geometry(s.id)!;
+      const center = from.mpr ? from.mpr.center : centerOf(from);
+      if (kind === 'oblique') {
+        const axes = from.mpr ? { u: from.mpr.u, v: from.mpr.v } : { u: geo.u, v: geo.v };
+        desk = { views: [{ ...clean, slab: from.slab, slabMm: from.slabMm, mpr: { role: 'free', center, ...axes } }], layout: '11', active: 0, maxed: null, tool: 'swivel' };
+      } else {
+        // Le plan regardé au moment d'ouvrir le MPR devient le plan principal.
+        const n = unit(from.mpr ? cross(from.mpr.u, from.mpr.v) : cross(geo.u, geo.v));
+        const facing = (p: Plane) => Math.abs(dot(n, cross(PLANE_AXES[p].u, PLANE_AXES[p].v)));
+        const main = (['ax', 'cor', 'sag'] as Plane[]).reduce((a, b) => (facing(b) > facing(a) + 1e-6 ? b : a));
+        const order = [main, ...(['ax', 'sag', 'cor'] as Plane[]).filter((p) => p !== main)];
+        desk = { views: order.map((role) => ({ ...clean, mpr: { role, center, ...PLANE_AXES[role] } })), layout: 'mpr', active: 0, maxed: null, tool: 'pointer' };
+      }
+      warnVolume(vol);
     }
-    if (v.mpr) {
-      ctl.patch(i, { mpr: null, slab: 'none', slice: sliceAt(v.seriesId, v.mpr.center) });
-      setTool('pointer');
-      return;
-    }
-    const why = model.whyNoVolume(v.seriesId);
-    if (why) return say(`MPR indisponible · ${why}`);
-    const vol = await ensureVolume(v.seriesId, v.windowKey);
-    const now = st.current.views[i];
-    if (!vol || !now || now.seriesId !== v.seriesId || now.mpr) return;
-    const geo = model.geometry(v.seriesId)!;
-    ctl.patch(i, { mpr: { role: 'free', center: centerOf(now), u: geo.u, v: geo.v } });
-    setCine(null);
-    setTool('swivel');
-    warnVolume(vol);
-  }, [centerOf, ctl, ensureVolume, model, say, sliceAt, warnVolume]);
-
-  const toggleMpr3 = useCallback(async () => {
-    const i = st.current.active;
-    if (st.current.views.some((v) => v.mpr && v.mpr.role !== 'free')) return exitGroup();
-    const v = st.current.views[i];
-    const why = model.whyNoVolume(v.seriesId);
-    if (why) return say(`MPR indisponible · ${why}`);
-    const vol = await ensureVolume(v.seriesId, v.windowKey);
-    const now = st.current.views[i];
-    if (!vol || !now || now.seriesId !== v.seriesId) return;
-    const center = now.mpr ? now.mpr.center : centerOf(now);
-    const base: View = { ...newView(model.manifest(v.seriesId)), windowKey: now.windowKey, wl: now.wl, invert: now.invert };
-    const make = (role: Plane): View => ({ ...base, mpr: { role, center, ...PLANE_AXES[role] } as MprState });
-    beforeMpr.current = {
-      views: st.current.views.map((x) => (x.mpr ? { ...x, mpr: null, slab: 'none' } : x)),
-      layout: st.current.layout,
-      active: i,
-    };
-    setLayoutState('22');
-    setMaxed(null);
-    setCine(null);
-    st.current.active = 0;
-    setActive(0);
-    setTool('pointer');
-    setViews([make('ax'), make('sag'), make('cor'), { ...base, slice: sliceAt(v.seriesId, center) }]);
-    warnVolume(vol);
-  }, [centerOf, ensureVolume, exitGroup, model, say, setViews, sliceAt, warnVolume]);
+    store();
+    const id = replace ?? ++tabCount.current;
+    const tab: Tab = { id, kind, seriesId: s.id };
+    updateTabs(replace ? st.current.tabs.map((t) => (t.id === id ? tab : t)) : [...st.current.tabs, tab], id);
+    place(desk);
+  };
+  /** Touche ou menu : ouvre l'onglet, y retourne s'il existe déjà, et depuis cet onglet revient à Visualisation. */
+  const toggleRecon = useCallback(
+    (kind: ReconKind) => {
+      if (kindNow() === kind) return goTab(BASE);
+      const v = st.current.views[st.current.active];
+      const known = st.current.tabs.find((t) => t.kind === kind && t.seriesId === v.seriesId);
+      if (known) goTab(known.id);
+      else void openRecon.current(kind, v);
+    },
+    [goTab]
+  );
+  const toggleSwivel = useCallback(() => {
+    if (kindNow() === 'mpr3') setTool((t) => (t === 'swivel' ? 'pointer' : 'swivel'));
+    else toggleRecon('oblique');
+  }, [toggleRecon]);
+  const toggleMip = useCallback(() => {
+    const kind = kindNow();
+    // Dans un MPR, le MIP épaissit le plan affiché.
+    if (kind === 'mpr3' || kind === 'oblique') slabRef.current('mip');
+    else toggleRecon('mip');
+  }, [toggleRecon]);
+  const slabRef = useRef<(m: View['slab']) => void>(() => {});
 
   /**
    * Axial, sagittal ou coronal dans la fenêtre active, sans changer de niveau.
    * Le plan d'acquisition s'affiche en images natives, les autres sont recalculés dans le volume.
-   * Sans volume possible, passe à une série acquise dans ce plan s'il y en a une.
+   * Ne change jamais de série : si le plan ne peut pas être calculé, le lecteur dit pourquoi.
    */
   const planeTicket = useRef(0);
   const showPlane = useCallback(
@@ -483,8 +564,8 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       const v = st.current.views[i];
       const pane = st.current.views.findIndex((x) => x.mpr?.role === role);
       if (pane >= 0) {
-        ctl.activate(pane);
-        setMaxed(pane);
+        setMaxed((m) => (m === null ? null : 0));
+        ctl.promote(pane);
         return;
       }
       const s = model.manifest(v.seriesId);
@@ -492,25 +573,21 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       const square: Partial<View> = { zoom: 1, panX: 0, panY: 0, rot: 0, flipH: false, flipV: false };
       const why = native ? model.whyNoVolume(v.seriesId) : 'Plan d’acquisition inconnu';
       if (native === role) {
-        if (v.mpr) ctl.patch(i, { ...square, mpr: null, slab: 'none', slice: sliceAt(v.seriesId, v.mpr.center) });
+        if (v.mpr) ctl.patch(i, { ...square, mpr: null, slice: sliceAt(v.seriesId, v.mpr.center) });
         setTool((t) => (t === 'swivel' ? 'pointer' : t));
         return;
       }
-      if (why) {
-        const other = series.find((x) => x.modality === s.modality && model.plane(x.id) === role && x.sliceCount > 1);
-        if (!other) return say(`${PLANE_LABEL[role]} indisponible · ${why}`);
-        showSeries(i, other.id);
-        return;
-      }
+      if (why) return say(`${PLANE_LABEL[role]} indisponible · ${why}`);
+      const tab = st.current.tabId;
       const vol = await ensureVolume(v.seriesId, v.windowKey);
       const now = st.current.views[i];
-      if (!vol || ticket !== planeTicket.current || !now || now.seriesId !== v.seriesId) return;
-      ctl.patch(i, { ...square, slab: now.mpr ? now.slab : 'none', mpr: { role: 'free', center: now.mpr?.center ?? centerOf(now), ...PLANE_AXES[role] } });
+      if (!vol || ticket !== planeTicket.current || tab !== st.current.tabId || !now || now.seriesId !== v.seriesId) return;
+      ctl.patch(i, { ...square, mpr: { role: 'free', center: now.mpr?.center ?? centerOf(now), ...PLANE_AXES[role] } });
       setCine((c) => (c === i ? null : c));
       setTool((t) => (t === 'swivel' ? 'pointer' : t));
       if (!now.mpr) warnVolume(vol);
     },
-    [centerOf, ctl, ensureVolume, model, say, series, showSeries, sliceAt, warnVolume]
+    [centerOf, ctl, ensureVolume, model, say, sliceAt, warnVolume]
   );
 
   const setSlab = useCallback(
@@ -527,16 +604,19 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     [ctl, model, say]
   );
 
+  slabRef.current = setSlab;
+
   const applyPreset = useCallback(
     async (slot: number) => {
       const i = st.current.active;
       const v = st.current.views[i];
       const p = presetsOf(archive, model.manifest(v.seriesId), v.windowKey)[slot - 1];
       if (!p) return;
+      if (p.missing) return say(`Fenêtre ${p.label.toLowerCase()} indisponible · Densités absentes du fichier`);
       if (v.mpr && p.windowKey !== v.windowKey) await ensureVolume(v.seriesId, p.windowKey);
       ctl.patch(i, { windowKey: p.windowKey, wl: p.wl });
     },
-    [archive, ctl, ensureVolume, model]
+    [archive, ctl, ensureVolume, model, say]
   );
 
   /* ---------- Cas pédagogique ---------- */
@@ -550,6 +630,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
   const keySlice = archive.manifest.keySliceIndex ?? annotated[0]?.slice ?? Math.floor(series[0].sliceCount / 2);
   const showAt = useCallback(
     (seriesId: string, slice: number, windowKey?: string) => {
+      goTab(BASE);
       const i = st.current.active;
       const s = model.manifest(seriesId);
       const cur = st.current.views[i];
@@ -560,7 +641,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       ctl.patch(k, p);
       ctl.goTo(k, Math.max(0, Math.min(s.sliceCount - 1, slice)));
     },
-    [ctl, model, showSeries]
+    [ctl, goTab, model, showSeries]
   );
   const goKeySlice = useCallback(
     () => showAt((annotated.find((a) => a.slice === keySlice) ?? annotated[0])?.seriesId ?? series[0].id, keySlice, archive.manifest.keyWindowKey),
@@ -570,7 +651,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
   const reset = useCallback(() => {
     const i = st.current.active;
     const v = st.current.views[i];
-    const clean: Partial<View> = { zoom: 1, panX: 0, panY: 0, rot: 0, flipH: false, flipV: false, invert: false, wl: null, slab: 'none' };
+    const clean: Partial<View> = { zoom: 1, panX: 0, panY: 0, rot: 0, flipH: false, flipV: false, invert: false, wl: null, slab: kindNow() === 'mip' ? 'mip' : 'none' };
     if (v.mpr) {
       const geo = model.geometry(v.seriesId)!;
       const vol = volumeOf(v);
@@ -612,6 +693,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       setLinked(false);
       return;
     }
+    goTab(BASE);
     if (st.current.views.length < 2) {
       setLayout('12');
     }
@@ -624,7 +706,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     setViews(vs.map((v, j) => (j === st.current.active ? v : { ...v, slice: alignTo(a, v) })));
     anchor();
     setLinked(true);
-  }, [alignTo, anchor, linkKind, say, setLayout, setViews]);
+  }, [alignTo, anchor, goTab, linkKind, say, setLayout, setViews]);
 
   const oneToOne = useCallback(() => {
     const i = st.current.active;
@@ -663,12 +745,13 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         case 'preset1': return void applyPreset(1);
         case 'preset2': return void applyPreset(2);
         case 'preset3': return void applyPreset(3);
+        case 'preset4': return void applyPreset(4);
         case 'planeAx': return void showPlane('ax');
         case 'planeSag': return void showPlane('sag');
         case 'planeCor': return void showPlane('cor');
-        case 'mprSwivel': return void toggleSwivel();
-        case 'mpr3': return void toggleMpr3();
-        case 'mip': return setSlab('mip');
+        case 'mprSwivel': return toggleSwivel();
+        case 'mpr3': return toggleRecon('mpr3');
+        case 'mip': return toggleMip();
         case 'slabUp': return v.slab !== 'none' ? ctl.slab(i, 1) : undefined;
         case 'slabDown': return v.slab !== 'none' ? ctl.slab(i, -1) : undefined;
         case 'pointer': case 'window': case 'zoom': case 'pan': case 'line': case 'angle': case 'ellipse':
@@ -715,7 +798,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
       }
     },
     [applyPreset, ctl, embedded, fullscreen, goKeySlice, model, oneToOne, pickTool, removeGraphics, reset, series,
-      setLayout, setSlab, showPlane, showSeries, toggleLink, toggleMpr3, toggleSwivel]
+      setLayout, showPlane, showSeries, toggleLink, toggleMip, toggleRecon, toggleSwivel]
   );
 
   /* ---------- Clavier ---------- */
@@ -819,8 +902,10 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
     saveBindings(b);
     setBindings(b ?? defaultBindings());
   }, []);
-  const [rows, cols] = maxed !== null ? [1, 1] : LAYOUTS[layout];
+  const isMpr = layout === 'mpr' && maxed === null;
+  const [rows, cols] = maxed !== null ? [1, 1] : layout === 'mpr' ? [2, 2] : LAYOUTS[layout];
   const groupOn = views.some((v) => v.mpr && v.mpr.role !== 'free');
+  const kind = tabs.find((t) => t.id === tabId)!.kind;
   const presets = presetsOf(archive, model.manifest(activeView.seriesId), activeView.windowKey);
   const measuring = isDrawTool(tool);
   const openPop = (kind: 'presets' | 'layout' | 'measure') => (e: React.MouseEvent) => {
@@ -861,6 +946,19 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         }
       }}
     >
+      <div className={`tabs ${tabs.length > 1 ? 'many' : ''}`} role="tablist" aria-label="Modes">
+        {tabs.map((t) => (
+          <div key={t.id} className={`tab ${t.id === tabId ? 'on' : ''}`} onAuxClick={(e) => e.button === 1 && closeTab(t.id)}>
+            <button type="button" role="tab" aria-selected={t.id === tabId} onClick={() => goTab(t.id)}>
+              {TAB_NAME[t.kind]}
+              {t.kind !== 'base' && <span>{cleanName(model.manifest(t.seriesId))}</span>}
+            </button>
+            {t.kind !== 'base' && (
+              <button type="button" className="x" aria-label={`Fermer ${TAB_NAME[t.kind]}`} title="Fermer" onClick={() => closeTab(t.id)}><X /></button>
+            )}
+          </div>
+        ))}
+      </div>
       <div className="bar" role="toolbar" aria-label="Outils">
         {btn(tool === 'pointer', 'pointer', 'Pointeur : défiler, sélectionner', <MousePointer2 />)}
         <div className="split">
@@ -877,7 +975,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         {btn(tool === 'text', 'text', 'Texte', <Type />, 'wide')}
         <button type="button" className={`tb narrow ${measuring ? 'on' : ''}`} aria-label="Mesures" onClick={openPop('measure')}><Ruler /></button>
         <hr />
-        <button type="button" className="tb" title="Disposition" aria-label="Disposition" onClick={openPop('layout')}>{layout === '11' ? <Square /> : layout === '22' || layout === '23' ? <Grid2x2 /> : <Columns2 />}</button>
+        <button type="button" className="tb" title="Disposition" aria-label="Disposition" onClick={openPop('layout')}>{layout === '11' ? <Square /> : layout === '22' || layout === '23' || layout === 'mpr' ? <Grid2x2 /> : <Columns2 />}</button>
         {btn(linked, 'link', linked ? 'Délier les séries' : 'Lier les séries', <Link2 />)}
         {btn(cine !== null, 'cine', 'Ciné', cine !== null ? <Pause /> : <Play />)}
         <hr />
@@ -904,7 +1002,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
         </div>
       )}
 
-      <div className="grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0,1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0,1fr))` }} data-layout={maxed !== null ? '11' : layout}>
+      <div className={`grid ${isMpr ? 'mpr' : ''}`} style={isMpr ? undefined : { gridTemplateColumns: `repeat(${cols}, minmax(0,1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0,1fr))` }} data-layout={maxed !== null ? '11' : layout}>
         {views.map((v, i) => {
           if (maxed !== null && maxed !== i) return null;
           const role = v.mpr && v.mpr.role !== 'free' ? v.mpr.role : null;
@@ -969,7 +1067,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
           {pop.kind === 'presets' &&
             presets.map((p, k) => (
               <div className="preset" key={k}>
-                {item(`preset${k + 1}` as ActionId, p.label, null, activeView.windowKey === p.windowKey && sameWl(activeView.wl, p.wl))}
+                {item(`preset${k + 1}` as ActionId, p.label, null, !p.missing && activeView.windowKey === p.windowKey && sameWl(activeView.wl, p.wl), p.missing)}
                 <button
                   type="button"
                   title={p.custom ? 'Rétablir le préréglage d’origine' : 'Enregistrer le réglage actuel ici'}
@@ -986,7 +1084,7 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
             ))}
           {pop.kind === 'layout' && (
             <div className="layouts">
-              {(Object.keys(LAYOUTS) as LayoutId[]).map((id) => (
+              {(Object.keys(LAYOUTS) as GridId[]).map((id) => (
                 <button key={id} type="button" className={layout === id ? 'on' : ''} title={tip(`${LAYOUTS[id][0]} × ${LAYOUTS[id][1]}`, `layout${id}` as ActionId)} aria-label={`${LAYOUTS[id][0]} × ${LAYOUTS[id][1]}`} onClick={() => { setPop(null); setLayout(id); }}>
                   <i style={{ gridTemplateColumns: `repeat(${LAYOUTS[id][1]},1fr)`, gridTemplateRows: `repeat(${LAYOUTS[id][0]},1fr)` }}>
                     {Array.from({ length: LAYOUTS[id][0] * LAYOUTS[id][1] }, (_, k) => <b key={k} />)}
@@ -1023,15 +1121,15 @@ const Workstation: React.FC<TPackViewerProps> = ({ archive, onLoadNewArchive, em
               <button key={id} type="button" title={tip(text, id)} aria-label={text} data-act={id} onClick={() => { setMenu(null); run(id); }}>{icon}</button>
             ))}
           </div>
-          {item('mpr3', groupOn ? 'Quitter le MPR' : 'MPR 3 plans', groupOn ? <X /> : <Axis3d />, false, Boolean(why))}
-          {item('mprSwivel', activeView.mpr?.role === 'free' ? 'Quitter le MPR oblique' : groupOn ? 'Tourner les plans' : 'MPR oblique', <Rotate3d />, tool === 'swivel', Boolean(why))}
+          {kind !== 'mpr3' && item('mpr3', 'MPR 3 plans', <Axis3d />, false, Boolean(why))}
+          {kind !== 'oblique' && item('mprSwivel', groupOn ? 'Tourner les plans' : 'MPR oblique', <Rotate3d />, groupOn && tool === 'swivel', Boolean(why))}
           <div className="planes">
             {([['planeAx', 'ax'], ['planeSag', 'sag'], ['planeCor', 'cor']] as [ActionId, Plane][]).map(([id, p]) => (
               <button key={p} type="button" title={tip(PLANE_LABEL[p], id)} data-act={id} onClick={() => { setMenu(null); run(id); }}>{PLANE_LABEL[p]}</button>
             ))}
           </div>
           {why && <small>MPR indisponible · {why}</small>}
-          {item('mip', 'MIP', <Layers />, activeView.slab === 'mip')}
+          {kind !== 'mip' && item('mip', 'MIP', <Layers />, activeView.slab === 'mip')}
           {activeView.slab !== 'none' && (
             <div className="planes">
               {([['mip', 'MIP'], ['minip', 'MinIP'], ['avg', 'Moyenne']] as [View['slab'], string][]).map(([m, l]) => (
