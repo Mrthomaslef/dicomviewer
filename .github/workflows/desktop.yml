@@ -32,10 +32,16 @@ jobs:
         run: node test/smoke.mjs "out/win-unpacked/TPack PACS.exe"
         env:
           SHOT: capture.png
-      - name: Tester les mises à jour et la version portable
+      - name: Tester les mises à jour
+        run: node test/update.mjs
+      - name: Tester la version portable
+        shell: pwsh
         run: |
-          node test/update.mjs
-          node test/smoke.mjs out/TPack-PACS-Windows-portable.exe || echo "portable : à vérifier"
+          Start-Process out/TPack-PACS-Windows-portable.exe -ArgumentList '--remote-debugging-port=9333', "$PWD/test/fantome.tpack"
+          node test/portable.mjs
+          $code = $LASTEXITCODE
+          Get-Process 'TPack PACS*' -ErrorAction SilentlyContinue | Stop-Process -Force
+          exit $code
       - name: Tester l'installation Windows
         shell: pwsh
         run: |
