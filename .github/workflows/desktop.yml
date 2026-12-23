@@ -50,7 +50,9 @@ jobs:
           if (-not $exe) { throw 'Application non installée' }
           node test/smoke.mjs $exe.FullName
           if ($LASTEXITCODE) { throw 'Échec du test après installation' }
-          cmd /c assoc .tpack
+          $id = (Get-ItemProperty 'HKCU:\Software\Classes\.tpack' -ErrorAction Stop).'(default)'
+          if (-not $id) { throw 'Double-clic sur .tpack non associé' }
+          Write-Host " ok  .tpack associé à $id"
       - uses: actions/upload-artifact@v4
         with:
           name: capture-${{ runner.os }}
